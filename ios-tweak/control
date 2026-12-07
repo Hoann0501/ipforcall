@@ -1,0 +1,9 @@
+Package: com.ipforcall.backlight
+Name: IPForCall Backlight Controller
+Version: 1.0.0
+Architecture: iphoneos-arm64
+Description: Rootless SpringBoard helper to turn off IPS LCD hardware backlight cleanly with multi-layer hardware failsafes.
+Maintainer: IPForCall
+Author: IPForCall
+Section: Tweaks
+Depends: mobilesubstrate | ellekit

@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+  <title>IPForCall — Điều khiển &amp; Xem trực tiếp iPhone</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css?v=4" />
+</head>
+<body>
+  <div id="lobbyScreen" class="lobby-screen">
+    <div class="lobby-card">
+      <div class="key-gate-brand">
+        <span class="key-gate-logo">IPForCall</span>
+        <span class="key-gate-badge">WEBRTC</span>
+      </div>
+      <h1>Kết nối tới iPhone 6s</h1>
+      <p class="subtitle">Nhập Tên phòng và Mật khẩu phòng do Admin cấp để theo dõi &amp; bật/tắt Camera, Mic, Âm thanh từ xa.</p>
+
+      <form id="joinForm" autocomplete="off">
+        <label class="field">
+          <span>Tên phòng</span>
+          <input id="roomInput" type="text" placeholder="Nhập tên phòng..." required minlength="2" maxlength="48" pattern="[A-Za-z0-9_-]+" />
+        </label>
+
+        <label class="field">
+          <span>Mật khẩu phòng</span>
+          <input id="pinInput" type="password" placeholder="Nhập mật khẩu phòng..." required minlength="4" maxlength="64" />
+        </label>
+
+        <label class="checkbox-row">
+          <input id="listenOnlyCheck" type="checkbox" />
+          <span>Chỉ nghe (không xin quyền Mic bên Web)</span>
+        </label>
+
+        <div id="lobbyError" class="error-banner hidden"></div>
+
+        <button id="joinBtn" type="submit" class="btn-primary">Kết nối ngay</button>
+      </form>
+
+      <div class="login-aux-links">
+        <a href="/admin" class="login-aux-link">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+            <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+          </svg>
+          <span>Quản trị phòng &amp; mật khẩu (/admin)</span>
+        </a>
+      </div>
+    </div>
+  </div>
+
+  <div id="stageScreen" class="stage-screen hidden">
+    <video id="remoteVideo" autoplay playsinline muted></video>
+    <audio id="remoteAudio" autoplay playsinline class="sr-audio"></audio>
+
+    <div id="standbyOverlay" class="standby-overlay">
+      <div class="standby-card">
+        <div id="standbySpinner" class="spinner"></div>
+        <div id="standbyTitle" class="standby-title">Đang kết nối máy chủ...</div>
+        <div id="standbyDesc" class="standby-desc">Đang kiểm tra trạng thái thiết bị iOS</div>
+        <div id="standbyQuickActions" class="standby-actions hidden">
+          <button id="quickCamBtn" type="button" class="ctrl-btn ctrl-accent">Bật Camera iPhone</button>
+          <button id="quickMicBtn" type="button" class="ctrl-btn">Bật Mic iPhone</button>
+          <button id="quickAudioBtn" type="button" class="ctrl-btn">Bật Loa iPhone</button>
+        </div>
+      </div>
+    </div>
+
+    <header id="topHud" class="top-hud">
+      <div class="hud-left">
+        <span id="connPill" class="pill pill-warn">Đang kết nối...</span>
+        <span id="roomBadge" class="pill pill-dark"></span>
+        <span id="videoStats" class="pill pill-dark">Chế độ chờ</span>
+      </div>
+      <div class="hud-right">
+        <span id="phonePowerPill" class="pill pill-dark">Pin: --</span>
+        <span id="phoneAudioPill" class="pill pill-dark">Âm thanh iP: --</span>
+        <span id="phoneStatePill" class="pill pill-dark">Trạng thái iP: --</span>
+        <button id="unlockAudioBtn" type="button" class="icon-btn ctrl-gold hidden">Chạm mở tiếng</button>
+        <button id="toggleHudBtn" type="button" class="icon-btn" title="Ẩn/hiện thanh điều khiển">Ẩn bảng</button>
+      </div>
+    </header>
+
+    <footer id="bottomBar" class="bottom-bar split-bar">
+      <section class="ctrl-panel panel-iphone">
+        <div class="panel-title">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="6" y="2" width="12" height="20" rx="2"></rect>
+            <line x1="12" y1="18" x2="12.01" y2="18"></line>
+          </svg>
+          <span>Điều khiển từ xa iPhone</span>
+        </div>
+        <div class="bar-group">
+          <button id="hostCamBtn" type="button" class="ctrl-btn" title="Bật/Tắt Camera trước trên iPhone">Cam iP: Tắt</button>
+          <button id="hostMicBtn" type="button" class="ctrl-btn" title="Bật/Tắt Micro trên iPhone">Mic iP: Tắt</button>
+          <button id="hostAudioBtn" type="button" class="ctrl-btn" title="Bật/Tắt truyền âm thanh Web -> iPhone">Loa iP: Tắt</button>
+          <select id="presetSelect" class="ctrl-select" title="Chất lượng video từ iPhone">
+            <option value="1080p30">1080p · 30fps</option>
+            <option value="1080p20">1080p · 20fps</option>
+            <option value="720p20">720p · 20fps</option>
+          </select>
+        </div>
+      </section>
+
+      <section class="ctrl-panel panel-web">
+        <div class="panel-title">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2" y="3" width="20" height="14" rx="2"></rect>
+            <line x1="8" y1="21" x2="16" y2="21"></line>
+            <line x1="12" y1="17" x2="12" y2="21"></line>
+          </svg>
+          <span>Điều chỉnh trên Web này</span>
+        </div>
+        <div class="bar-group">
+          <button id="micBtn" type="button" class="btn-circle active" title="Bật / Tắt Mic bên Web">Mic Web: Bật</button>
+          <select id="micSelect" class="ctrl-select" title="Chọn Microphone bên Web"></select>
+          <label class="mini-label">Gain <span id="micGainVal">150%</span></label>
+          <input id="micGainSlider" type="range" min="1.0" max="3.0" step="0.1" value="1.5" class="slider" />
+          <label class="mini-label">Loa Web</label>
+          <input id="volumeSlider" type="range" min="0" max="1" step="0.05" value="1" class="slider" />
+        </div>
+        <div class="bar-group">
+          <button id="rotateBtn" type="button" class="ctrl-btn">Xoay 0°</button>
+          <button id="flipHBtn" type="button" class="ctrl-btn">Lật ngang</button>
+          <button id="flipVBtn" type="button" class="ctrl-btn">Lật dọc</button>
+          <button id="fitBtn" type="button" class="ctrl-btn">Vừa khung</button>
+          <button id="fullscreenBtn" type="button" class="ctrl-btn">Toàn màn hình</button>
+          <div id="toastBanner" class="toast-banner hidden"></div>
+          <button id="leaveBtn" type="button" class="btn-danger">Thoát</button>
+        </div>
+      </section>
+    </footer>
+  </div>
+
+  <script src="/app.js?v=4"></script>
+</body>
+</html>

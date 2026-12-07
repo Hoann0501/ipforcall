@@ -1,0 +1,37 @@
+# Strictly exclude existing WebSP project, secrets, and local DBs
+WebSP/
+websp/
+server/data/
+server/deploy/.deploy.env
+*.deploy.env
+*.env
+!.env.example
+!server/deploy/.deploy.env.example
+*.sqlite*
+*.pem
+*_backups/
+
+# Node.js
+node_modules/
+npm-debug.log*
+
+# iOS / Xcode / XcodeGen / TrollStore build outputs
+*.xcodeproj/
+*.xcworkspace/
+DerivedData/
+build/
+# Build & release artifacts
+Payload/
+dist/
+*.ipa
+*.tipa
+
+# Theos rootless tweak build outputs
+ios-tweak/.theos/
+ios-tweak/packages/
+ios-tweak/obj/
+
+# OS & Editor junk
+.DS_Store
+Thumbs.db
+*.log

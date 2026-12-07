@@ -1,0 +1,177 @@
+name: Build iOS IPA & Rootless Tweak
+
+permissions:
+  contents: write
+
+on:
+  push:
+    branches: [ "main", "master" ]
+    paths:
+      - "ios-app/**"
+      - "ios-tweak/**"
+      - ".github/workflows/build-ios.yml"
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    name: Build IPForCall.ipa (TrollStore)
+    runs-on: macos-15
+    outputs:
+      has_server_secret: ${{ steps.inject-config.outputs.has_server_secret }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Inject Private Server Config
+        id: inject-config
+        env:
+          IPFORCALL_SERVER_URL: ${{ secrets.IPFORCALL_SERVER_URL }}
+          IPFORCALL_DEVICE_KEY: ${{ secrets.IPFORCALL_DEVICE_KEY }}
+        run: |
+          PLIST="ios-app/Config/Info.plist"
+          HAS_SECRET="false"
+          if [ -n "$IPFORCALL_SERVER_URL" ]; then
+            /usr/libexec/PlistBuddy -c "Set :IPForCallServerURL $IPFORCALL_SERVER_URL" "$PLIST"
+            HAS_SECRET="true"
+          fi
+          if [ -n "$IPFORCALL_DEVICE_KEY" ]; then
+            /usr/libexec/PlistBuddy -c "Set :IPForCallDeviceKey $IPFORCALL_DEVICE_KEY" "$PLIST"
+          fi
+          echo "has_server_secret=$HAS_SECRET" >> "$GITHUB_OUTPUT"
+
+      - name: Install XcodeGen and ldid
+        run: brew install xcodegen ldid
+
+      - name: Generate Xcode Project
+        run: |
+          cd ios-app
+          xcodegen generate
+
+      - name: Build Unsigned Release App (iOS 15.0 arm64)
+        run: |
+          set -o pipefail
+          cd ios-app
+          set +e
+          xcodebuild build \
+            -project IPForCall.xcodeproj \
+            -scheme IPForCall \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee build.log
+          RC=$?
+          set -e
+          if [ $RC -ne 0 ]; then
+            grep -E "error:|fatal error:|xcodebuild: error" build.log | head -n 20 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit $RC
+          fi
+
+      - name: Package IPA & Apply TrollStore Entitlements via ldid
+        run: |
+          cd ios-app
+          APP_PATH="build/Build/Products/Release-iphoneos/IPForCall.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "Error: IPForCall.app not found at $APP_PATH"
+            exit 1
+          fi
+
+          rm -rf Payload IPForCall.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+
+          if [ -d "Payload/IPForCall.app/Frameworks" ]; then
+            for fw in Payload/IPForCall.app/Frameworks/*.framework; do
+              [ -d "$fw" ] || continue
+              BIN_NAME=$(basename "$fw" .framework)
+              if [ -f "$fw/$BIN_NAME" ]; then
+                ldid -S "$fw/$BIN_NAME"
+              fi
+            done
+            find "Payload/IPForCall.app/Frameworks" -maxdepth 2 -type f -name "*.dylib" -exec ldid -S {} +
+          fi
+          ldid -SConfig/Entitlements.plist "Payload/IPForCall.app/IPForCall"
+
+          zip -9r IPForCall.ipa Payload
+          rm -rf Payload
+
+      - name: Upload IPForCall.ipa Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: IPForCall-IPA
+          path: ios-app/IPForCall.ipa
+
+  build-tweak:
+    name: Build IPForCallBacklight Rootless DEB
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install Theos & Dependencies
+        run: |
+          brew install ldid dpkg xz
+          git clone --depth 1 --recursive https://github.com/theos/theos.git "$HOME/theos"
+          rm -rf "$HOME/theos/sdks"
+          git clone --depth 1 https://github.com/theos/sdks.git "$HOME/theos/sdks"
+
+      - name: Compile Rootless Package (arm64)
+        run: |
+          set -o pipefail
+          export THEOS="$HOME/theos"
+          cd ios-tweak
+          make clean
+          set +e
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless 2>&1 | tee tweak_build.log
+          RC=$?
+          set -e
+          if [ $RC -ne 0 ]; then
+            grep -E "error:|fatal error:|Logos" tweak_build.log | head -n 20 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit $RC
+          fi
+
+      - name: Upload Rootless .deb Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: IPForCallBacklight-Rootless-DEB
+          path: ios-tweak/packages/*.deb
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish Direct Download Release
+    runs-on: ubuntu-latest
+    needs: [build-ipa, build-tweak]
+    if: ${{ needs.build-ipa.outputs.has_server_secret == 'true' }}
+
+    steps:
+      - name: Download Built Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: Prepare Release Assets
+        run: |
+          mkdir -p release_assets
+          cp dist/IPForCall-IPA/IPForCall.ipa release_assets/IPForCall.ipa
+          DEB_FILE=$(find dist/IPForCallBacklight-Rootless-DEB -name "*.deb" | head -n1)
+          cp "$DEB_FILE" release_assets/IPForCallBacklight.deb
+          ls -lh release_assets
+
+      - name: Publish GitHub Release (latest)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete latest -y --repo "${{ github.repository }}" --cleanup-tag 2>/dev/null || true
+          gh release create latest release_assets/IPForCall.ipa release_assets/IPForCallBacklight.deb \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --title "IPForCall Latest Build" \
+            --notes "Direct 1-tap downloads for TrollStore (IPForCall.ipa) & Dopamine Rootless (IPForCallBacklight.deb)"

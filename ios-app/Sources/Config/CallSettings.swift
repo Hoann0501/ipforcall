@@ -1,0 +1,94 @@
+import Foundation
+
+enum QualityPreset: String, CaseIterable {
+    case p1080_30 = "1080p30"
+    case p1080_20 = "1080p20"
+    case p720_20  = "720p20"
+
+    var width: Int32 {
+        switch self {
+        case .p1080_30, .p1080_20: return 1920
+        case .p720_20: return 1280
+        }
+    }
+
+    var height: Int32 {
+        switch self {
+        case .p1080_30, .p1080_20: return 1080
+        case .p720_20: return 720
+        }
+    }
+
+    var fps: Int32 {
+        switch self {
+        case .p1080_30: return 30
+        case .p1080_20, .p720_20: return 20
+        }
+    }
+
+    var maxBitrateBps: Int {
+        switch self {
+        case .p1080_30: return 2_500_000
+        case .p1080_20: return 1_800_000
+        case .p720_20:  return 1_000_000
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .p1080_30: return "1080p 30fps"
+        case .p1080_20: return "1080p 20fps"
+        case .p720_20:  return "720p 20fps"
+        }
+    }
+}
+
+struct CallSettings {
+    static var defaultServerURL: String {
+        let raw = (Bundle.main.object(forInfoDictionaryKey: "IPForCallServerURL") as? String ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw.isEmpty ? "https://call.example.com" : raw
+    }
+
+    static var deviceKey: String {
+        let raw = (Bundle.main.object(forInfoDictionaryKey: "IPForCallDeviceKey") as? String ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw.isEmpty ? "CHANGE_ME_DEVICE_KEY" : raw
+    }
+
+    var cameraEnabled: Bool
+    var micEnabled: Bool
+    var audioPlaybackEnabled: Bool
+    var preset: QualityPreset
+
+    private enum Keys {
+        static let cameraEnabled = "ipforcall.v2.cameraEnabled"
+        static let micEnabled = "ipforcall.v2.micEnabled"
+        static let audioPlaybackEnabled = "ipforcall.v2.audioPlaybackEnabled"
+        static let preset = "ipforcall.v2.preset"
+    }
+
+    static func load() -> CallSettings {
+        let ud = UserDefaults.standard
+        let cam = ud.object(forKey: Keys.cameraEnabled) as? Bool ?? false
+        let mic = ud.object(forKey: Keys.micEnabled) as? Bool ?? false
+        let audio = ud.object(forKey: Keys.audioPlaybackEnabled) as? Bool ?? false
+        let presetRaw = ud.string(forKey: Keys.preset) ?? QualityPreset.p1080_30.rawValue
+        let preset = QualityPreset(rawValue: presetRaw) ?? .p1080_30
+
+        return CallSettings(
+            cameraEnabled: cam,
+            micEnabled: mic,
+            audioPlaybackEnabled: audio,
+            preset: preset
+        )
+    }
+
+    func save() {
+        let ud = UserDefaults.standard
+        ud.set(cameraEnabled, forKey: Keys.cameraEnabled)
+        ud.set(micEnabled, forKey: Keys.micEnabled)
+        ud.set(audioPlaybackEnabled, forKey: Keys.audioPlaybackEnabled)
+        ud.set(preset.rawValue, forKey: Keys.preset)
+    }
+}

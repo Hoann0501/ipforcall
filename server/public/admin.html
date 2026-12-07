@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+  <title>IPForCall Admin — Quản lý phòng &amp; mật khẩu</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css?v=4" />
+</head>
+<body class="admin-body">
+  <div class="admin-wrap">
+    <div class="admin-card">
+      <div class="admin-head">
+        <div>
+          <div class="key-gate-brand key-gate-brand-left">
+            <span class="key-gate-logo">IPForCall</span>
+            <span class="key-gate-badge">ADMIN</span>
+          </div>
+          <h1>Quản trị phòng &amp; truy cập</h1>
+        </div>
+        <a href="/" class="ctrl-btn link-btn">Về trang Xem</a>
+      </div>
+
+      <section id="loginSection">
+        <p class="subtitle">Đăng nhập bằng mật khẩu Admin để đổi Tên phòng, Mật khẩu phòng và theo dõi trạng thái iPhone 6s.</p>
+        <form id="loginForm" autocomplete="off">
+          <label class="field">
+            <span>Mật khẩu Admin</span>
+            <input id="adminPassInput" type="password" placeholder="Nhập mật khẩu Admin..." required minlength="4" />
+          </label>
+          <div id="loginError" class="error-banner hidden"></div>
+          <button id="loginBtn" type="submit" class="btn-primary">Đăng nhập Admin</button>
+        </form>
+      </section>
+
+      <section id="panelSection" class="hidden">
+        <div class="admin-status-box" id="statusBox">
+          <div class="status-row"><span>Trạng thái iPhone</span><strong id="stHostOnline">--</strong></div>
+          <div class="status-row"><span>Chế độ</span><strong id="stMode">--</strong></div>
+          <div class="status-row"><span>Pin / Nhiệt</span><strong id="stPower">--</strong></div>
+          <div class="status-row"><span>Người đang xem</span><strong id="stViewers">0</strong></div>
+          <div class="status-row"><span>Tên phòng hiện tại</span><strong id="stRoom">--</strong></div>
+        </div>
+
+        <form id="roomForm" class="admin-form" autocomplete="off">
+          <h2>Đổi Tên phòng &amp; Mật khẩu phòng</h2>
+          <label class="field">
+            <span>Tên phòng (tài khoản vào xem)</span>
+            <input id="newRoomInput" type="text" required minlength="2" maxlength="48" pattern="[A-Za-z0-9_-]+" placeholder="Chỉ gồm chữ, số, _, -" />
+          </label>
+          <label class="field">
+            <span>Mật khẩu phòng mới (tối thiểu 4 ký tự)</span>
+            <input id="newPinInput" type="password" required minlength="4" maxlength="64" placeholder="Nhập mật khẩu phòng mới..." />
+          </label>
+          <label class="checkbox-row">
+            <input id="kickViewersCheck" type="checkbox" checked />
+            <span>Ngắt kết nối ngay các trình duyệt đang xem</span>
+          </label>
+          <div id="roomMsg" class="info-banner hidden"></div>
+          <button type="submit" class="btn-primary">Lưu Tên phòng &amp; Mật khẩu phòng</button>
+        </form>
+
+        <form id="adminPassForm" class="admin-form" autocomplete="off">
+          <h2>Đổi mật khẩu Admin</h2>
+          <label class="field">
+            <span>Mật khẩu Admin hiện tại</span>
+            <input id="curAdminPass" type="password" required minlength="4" />
+          </label>
+          <label class="field">
+            <span>Mật khẩu Admin mới (tối thiểu 6 ký tự)</span>
+            <input id="nextAdminPass" type="password" required minlength="6" maxlength="128" />
+          </label>
+          <div id="passMsg" class="info-banner hidden"></div>
+          <button type="submit" class="ctrl-btn full-btn">Cập nhật mật khẩu Admin</button>
+        </form>
+
+        <div class="admin-actions-row">
+          <button id="refreshBtn" type="button" class="ctrl-btn">Làm mới trạng thái</button>
+          <button id="logoutBtn" type="button" class="btn-danger">Đăng xuất</button>
+        </div>
+      </section>
+    </div>
+  </div>
+  <script src="/admin.js?v=4"></script>
+</body>
+</html>
