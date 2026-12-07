@@ -142,6 +142,11 @@ final class WebRTCManager: NSObject {
         broadcastTelemetry()
     }
 
+    func updateIceServers(_ servers: [RTCIceServer]) {
+        guard !servers.isEmpty else { return }
+        self.iceServers = servers
+    }
+
     func stopService() {
         isServiceRunning = false
         telemetryTimer?.cancel()

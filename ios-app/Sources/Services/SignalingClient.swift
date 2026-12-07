@@ -18,16 +18,25 @@ protocol SignalingClientDelegate: AnyObject {
 final class SignalingClient: NSObject {
     weak var delegate: SignalingClientDelegate?
 
+    private enum SocketState {
+        case stopped
+        case connecting(Date)
+        case connected(Date)
+        case waitingReconnect
+    }
+
     private let serverBaseURL: String
     private let deviceKey: String
 
     private var urlSession: URLSession?
     private var webSocketTask: URLSessionWebSocketTask?
-    private var pingTimer: DispatchSourceTimer?
+    private var healthTimer: DispatchSourceTimer?
     private var reconnectWorkItem: DispatchWorkItem?
     private var reconnectAttempt = 0
     private var isStopped = true
     private var isStandbyMode = true
+    private var hasJoined = false
+    private var socketState: SocketState = .stopped
     private var lastActivityDate = Date()
 
     private let pathMonitor = NWPathMonitor()
@@ -47,15 +56,11 @@ final class SignalingClient: NSObject {
 
     deinit {
         pathMonitor.cancel()
-        stopPingTimer()
+        stopHealthTimer()
     }
 
     func setStandbyMode(_ standby: Bool) {
-        if isStandbyMode == standby { return }
         isStandbyMode = standby
-        if !isStopped && webSocketTask != nil {
-            startPingTimer()
-        }
     }
 
     func fetchIceServers(completion: @escaping (Result<[RTCIceServer], Error>) -> Void) {
@@ -110,19 +115,44 @@ final class SignalingClient: NSObject {
 
     func connect() {
         isStopped = false
+        reconnectAttempt = 0
         reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+        startHealthTimer()
         openSocket()
     }
 
     func disconnect() {
         isStopped = true
+        socketState = .stopped
+        hasJoined = false
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
-        stopPingTimer()
+        stopHealthTimer()
         webSocketTask?.cancel(with: .normalClosure, reason: nil)
         webSocketTask = nil
         urlSession?.invalidateAndCancel()
         urlSession = nil
+    }
+
+    func verifyHealthOrReconnect() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, !self.isStopped else { return }
+            switch self.socketState {
+            case .connected:
+                if !self.hasJoined || Date().timeIntervalSince(self.lastActivityDate) > 12.0 {
+                    self.reconnectNow()
+                } else {
+                    self.probeCurrentConnection()
+                }
+            case .connecting(let since):
+                if Date().timeIntervalSince(since) > 10.0 {
+                    self.reconnectNow()
+                }
+            case .waitingReconnect, .stopped:
+                self.reconnectNow()
+            }
+        }
     }
 
     func sendHostState(_ state: [String: Any]) {
@@ -167,7 +197,7 @@ final class SignalingClient: NSObject {
                 self.delegate?.signalingNetworkDidChange(self, networkType: nextType)
                 if changed && path.status == .satisfied && !self.isStopped {
                     self.reconnectAttempt = 0
-                    self.reconnectNow()
+                    self.verifyHealthOrReconnect()
                 }
             }
         }
@@ -176,14 +206,20 @@ final class SignalingClient: NSObject {
 
     private func reconnectNow() {
         guard !isStopped else { return }
-        stopPingTimer()
-        webSocketTask?.cancel(with: .goingAway, reason: nil)
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+        hasJoined = false
+        let prevTask = webSocketTask
         webSocketTask = nil
+        prevTask?.cancel(with: .goingAway, reason: nil)
         openSocket()
     }
 
     private func openSocket() {
         guard !isStopped else { return }
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+
         var wsString = serverBaseURL
         if wsString.hasPrefix("https://") {
             wsString = "wss://" + wsString.dropFirst("https://".count)
@@ -199,23 +235,34 @@ final class SignalingClient: NSObject {
         urlSession?.invalidateAndCancel()
 
         let config = URLSessionConfiguration.default
-        config.waitsForConnectivity = true
+        config.waitsForConnectivity = false
+        config.timeoutIntervalForRequest = 12
+        config.timeoutIntervalForResource = 30
         config.networkServiceType = .responsiveData
+
         let session = URLSession(configuration: config, delegate: self, delegateQueue: .main)
         urlSession = session
         lastActivityDate = Date()
+        hasJoined = false
+        socketState = .connecting(Date())
+
         let task = session.webSocketTask(with: wsURL)
         webSocketTask = task
         task.resume()
         receiveNext(for: task)
     }
 
-    private func sendJSON(_ obj: [String: Any]) {
+    private func sendJSON(_ obj: [String: Any], verifyFailure: Bool = false) {
         guard !isStopped,
               let task = webSocketTask,
               let data = try? JSONSerialization.data(withJSONObject: obj),
               let text = String(data: data, encoding: .utf8) else { return }
-        task.send(.string(text)) { _ in }
+        task.send(.string(text)) { [weak self] error in
+            guard verifyFailure, let error = error else { return }
+            DispatchQueue.main.async {
+                self?.handleDrop(for: task, error: error)
+            }
+        }
     }
 
     private func receiveNext(for task: URLSessionWebSocketTask) {
@@ -239,8 +286,14 @@ final class SignalingClient: NSObject {
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = json["type"] as? String else { return }
 
+        lastActivityDate = Date()
+
         switch type {
+        case "pong":
+            break
         case "joined":
+            hasJoined = true
+            reconnectAttempt = 0
             let viewers = (json["viewers"] as? [String]) ?? []
             delegate?.signalingDidJoin(self, waitingViewers: viewers)
         case "viewer-joined":
@@ -271,60 +324,104 @@ final class SignalingClient: NSObject {
             let code = (json["code"] as? String) ?? "ERROR"
             let msg = (json["error"] as? String) ?? "Lỗi Signaling"
             delegate?.signaling(self, didReceiveError: code, message: msg)
+            if !isStopped {
+                if code == "INVALID_DEVICE_KEY" {
+                    scheduleReconnect(overrideDelay: 15.0)
+                } else if code == "HOST_REPLACED" || code == "NOT_AUTHENTICATED" {
+                    scheduleReconnect(overrideDelay: 3.0)
+                }
+            }
         default:
             break
         }
     }
 
-    private func startPingTimer() {
-        stopPingTimer()
-        let interval: TimeInterval = isStandbyMode ? 15.0 : 10.0
-        let staleLimit: TimeInterval = isStandbyMode ? 40.0 : 25.0
-
-        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-        timer.schedule(deadline: .now() + interval, repeating: interval, leeway: .seconds(1))
-        timer.setEventHandler { [weak self] in
+    private func probeCurrentConnection() {
+        guard !isStopped, let task = webSocketTask else { return }
+        sendJSON(["type": "ping"], verifyFailure: true)
+        task.sendPing { [weak self] err in
             DispatchQueue.main.async {
-                guard let self = self, !self.isStopped, let task = self.webSocketTask else { return }
-                if Date().timeIntervalSince(self.lastActivityDate) > staleLimit {
-                    self.reconnectNow()
-                    return
-                }
-                self.sendJSON(["type": "ping"])
-                task.sendPing { [weak self] err in
-                    DispatchQueue.main.async {
-                        guard let self = self, self.webSocketTask === task else { return }
-                        if err == nil {
-                            self.lastActivityDate = Date()
-                        }
-                    }
+                guard let self = self, !self.isStopped, self.webSocketTask === task else { return }
+                if let err = err {
+                    self.handleDrop(for: task, error: err)
+                } else {
+                    self.lastActivityDate = Date()
                 }
             }
         }
-        timer.resume()
-        pingTimer = timer
     }
 
-    private func stopPingTimer() {
-        pingTimer?.cancel()
-        pingTimer = nil
+    private func startHealthTimer() {
+        stopHealthTimer()
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        timer.schedule(deadline: .now() + 10.0, repeating: 10.0, leeway: .seconds(1))
+        timer.setEventHandler { [weak self] in
+            DispatchQueue.main.async {
+                self?.evaluateConnectionHealth()
+            }
+        }
+        timer.resume()
+        healthTimer = timer
+    }
+
+    private func evaluateConnectionHealth() {
+        guard !isStopped else { return }
+        let now = Date()
+        switch socketState {
+        case .stopped:
+            openSocket()
+        case .waitingReconnect:
+            if reconnectWorkItem == nil {
+                openSocket()
+            }
+        case .connecting(let since):
+            if now.timeIntervalSince(since) > 12.0 {
+                reconnectNow()
+            }
+        case .connected(let since):
+            guard webSocketTask != nil else {
+                reconnectNow()
+                return
+            }
+            if !hasJoined && now.timeIntervalSince(since) > 10.0 {
+                reconnectNow()
+                return
+            }
+            let staleLimit: TimeInterval = isStandbyMode ? 35.0 : 25.0
+            if now.timeIntervalSince(lastActivityDate) > staleLimit {
+                reconnectNow()
+                return
+            }
+            probeCurrentConnection()
+        }
+    }
+
+    private func stopHealthTimer() {
+        healthTimer?.cancel()
+        healthTimer = nil
     }
 
     private func handleDrop(for task: URLSessionWebSocketTask, error: Error?) {
         guard !isStopped, self.webSocketTask === task else { return }
-        stopPingTimer()
         webSocketTask = nil
+        hasJoined = false
+        socketState = .waitingReconnect
         delegate?.signalingDidDisconnect(self, error: error)
         scheduleReconnect()
     }
 
-    private func scheduleReconnect() {
+    private func scheduleReconnect(overrideDelay: TimeInterval? = nil) {
         guard !isStopped else { return }
         reconnectWorkItem?.cancel()
-        reconnectAttempt = min(reconnectAttempt + 1, 6)
-        let delay = min(Double(reconnectAttempt) * 1.8, 10.0)
+        reconnectWorkItem = nil
+        socketState = .waitingReconnect
+        reconnectAttempt = min(reconnectAttempt + 1, 8)
+        let delays: [TimeInterval] = [1.5, 3.0, 5.0, 8.0, 10.0]
+        let delay = overrideDelay ?? delays[min(max(reconnectAttempt - 1, 0), delays.count - 1)]
         let item = DispatchWorkItem { [weak self] in
-            self?.openSocket()
+            guard let self = self, !self.isStopped else { return }
+            self.reconnectWorkItem = nil
+            self.openSocket()
         }
         reconnectWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
@@ -334,15 +431,16 @@ final class SignalingClient: NSObject {
 extension SignalingClient: URLSessionWebSocketDelegate {
     func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
         guard !isStopped, self.webSocketTask === webSocketTask else { return }
-        lastActivityDate = Date()
+        let now = Date()
+        lastActivityDate = now
+        socketState = .connected(now)
         reconnectAttempt = 0
-        startPingTimer()
         delegate?.signalingDidConnect(self)
         sendJSON([
             "type": "join",
             "role": "host",
             "deviceKey": deviceKey
-        ])
+        ], verifyFailure: true)
     }
 
     func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {

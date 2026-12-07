@@ -2,6 +2,7 @@
 #import <objc/runtime.h>
 #include <dlfcn.h>
 #include <notify.h>
+#include <signal.h>
 #include <unistd.h>
 
 typedef void (*BKSHIDSetBacklightFn)(float factor, float duration);
@@ -26,6 +27,45 @@ typedef id (^IPFSceneTransitionBlock)(id);
 - (instancetype)initWithBundleIdentifier:(NSString *)bundleIdentifier flags:(unsigned int)flags reason:(unsigned int)reason name:(NSString *)name withHandler:(void (^)(BOOL acquired))handler;
 - (BOOL)valid;
 - (void)invalidate;
+@end
+
+@interface RBSProcessIdentifier : NSObject
++ (instancetype)identifierWithPid:(pid_t)pid;
+@end
+
+@interface RBSProcessIdentity : NSObject
++ (instancetype)identityForEmbeddedApplicationIdentifier:(NSString *)appIdentifier;
+@end
+
+@interface RBSTarget : NSObject
++ (instancetype)targetWithPid:(pid_t)pid;
++ (instancetype)targetWithProcessIdentifier:(id)identifier;
++ (instancetype)targetWithProcessIdentity:(id)identity;
+@end
+
+@interface RBSCPUAccessGrant : NSObject
++ (instancetype)grant;
++ (instancetype)grantUserInitiated;
++ (instancetype)grantWithUserInteractivity;
+@end
+
+@interface RBSJetsamPriorityGrant : NSObject
++ (instancetype)grantWithBand:(unsigned int)band;
+@end
+
+@interface RBSResistTerminationGrant : NSObject
++ (instancetype)grantWithResistance:(NSInteger)resistance;
+@end
+
+@interface RBSPreventIdleSleepGrant : NSObject
++ (instancetype)grant;
+@end
+
+@interface RBSAssertion : NSObject
+- (instancetype)initWithExplanation:(NSString *)explanation target:(id)target attributes:(NSArray *)attributes;
+- (BOOL)acquireWithError:(NSError **)error;
+- (oneway void)invalidate;
+- (BOOL)isValid;
 @end
 
 @interface FigCaptureClientSessionMonitor : NSObject
@@ -53,15 +93,36 @@ static NSTimeInterval gLastCallHeartbeat = 0;
 static id gBrightnessClient = nil;
 static BKSHIDSetBacklightFn gSetBacklightFn = NULL;
 static BKSProcessAssertion *gStandbyAssertion = nil;
+static id gRbsAssertion = nil;
+static pid_t gRbsTargetPid = 0;
 static dispatch_source_t gWatchdogTimer = nil;
 static dispatch_source_t gBtBatteryTimer = nil;
 static int gBtNotifyToken = NOTIFY_TOKEN_INVALID;
 static int gSbNotifyToken = NOTIFY_TOKEN_INVALID;
 static int gMsNotifyToken = NOTIFY_TOKEN_INVALID;
 static int gCallStateToken = NOTIFY_TOKEN_INVALID;
+static int gServiceDesiredToken = NOTIFY_TOKEN_INVALID;
+static int gAppPidToken = NOTIFY_TOKEN_INVALID;
 static uint64_t gMsHitCount = 1;
 
+static BOOL isServiceDesiredByUser(void) {
+    if (gServiceDesiredToken == NOTIFY_TOKEN_INVALID) {
+        notify_register_check("com.ipforcall.service.desired", &gServiceDesiredToken);
+    }
+    if (gServiceDesiredToken != NOTIFY_TOKEN_INVALID) {
+        uint64_t desired = 0;
+        if (notify_get_state(gServiceDesiredToken, &desired) == NOTIFY_STATUS_OK && desired == 1) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 static BOOL isCallStillActive(void) {
+    if (isServiceDesiredByUser()) {
+        gCallActive = YES;
+        return YES;
+    }
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
     if (gCallActive) {
         if (gLastCallHeartbeat > 0 && (now - gLastCallHeartbeat) > 120.0) {
@@ -236,16 +297,48 @@ static void publishBluetoothBatteryState(void) {
     notify_set_state(gBtNotifyToken, packed);
 }
 
+static pid_t readAppPid(void) {
+    if (gAppPidToken == NOTIFY_TOKEN_INVALID) {
+        notify_register_check("com.ipforcall.app.pid", &gAppPidToken);
+    }
+    if (gAppPidToken != NOTIFY_TOKEN_INVALID) {
+        uint64_t rawPid = 0;
+        if (notify_get_state(gAppPidToken, &rawPid) == NOTIFY_STATUS_OK && rawPid > 0) {
+            pid_t candidate = (pid_t)rawPid;
+            if (kill(candidate, 0) == 0) {
+                return candidate;
+            }
+        }
+    }
+    return 0;
+}
+
+static BOOL isRbsAssertionValid(id assertion) {
+    if (!assertion) return NO;
+    if ([assertion respondsToSelector:@selector(isValid)]) {
+        return [(RBSAssertion *)assertion isValid];
+    }
+    if ([assertion respondsToSelector:@selector(valid)]) {
+        return [(BKSProcessAssertion *)assertion valid];
+    }
+    return NO;
+}
+
 static void invalidateStandbyAssertion(void) {
+    if (gRbsAssertion) {
+        [(RBSAssertion *)gRbsAssertion invalidate];
+        gRbsAssertion = nil;
+    }
+    gRbsTargetPid = 0;
     if (gStandbyAssertion) {
         [gStandbyAssertion invalidate];
         gStandbyAssertion = nil;
     }
 }
 
-static void acquireStandbyAssertionStep(NSUInteger index) {
-    static const unsigned int reasons[] = { 4, 7, 10000 };
-    if (index >= 3) return;
+static void acquireBksFallbackStep(NSUInteger index) {
+    static const unsigned int reasons[] = { 10000, 7 };
+    if (index >= 2) return;
     unsigned int reason = reasons[index];
     dlopen("/System/Library/PrivateFrameworks/AssertionServices.framework/AssertionServices", RTLD_LAZY);
     Class cls = NSClassFromString(@"BKSProcessAssertion");
@@ -256,22 +349,124 @@ static void acquireStandbyAssertionStep(NSUInteger index) {
         reason:reason
         name:@"IPForCallStandby"
         withHandler:^(BOOL acquired) {
-            NSLog(@"[IPForCallTweak] Standby BKSProcessAssertion reason=%u acquired=%d", reason, acquired ? 1 : 0);
-            if (!acquired && (index + 1) < 3) {
+            NSLog(@"[IPForCallTweak] Standby BKSProcessAssertion fallback reason=%u acquired=%d", reason, acquired ? 1 : 0);
+            if (!acquired && (index + 1) < 2) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (isCallStillActive()) {
-                        invalidateStandbyAssertion();
-                        acquireStandbyAssertionStep(index + 1);
+                        if (gStandbyAssertion) {
+                            [gStandbyAssertion invalidate];
+                            gStandbyAssertion = nil;
+                        }
+                        acquireBksFallbackStep(index + 1);
                     }
                 });
             }
         }];
 }
 
+static BOOL tryAcquireRbsStandbyAssertion(pid_t pid) {
+    dlopen("/System/Library/PrivateFrameworks/RunningBoardServices.framework/RunningBoardServices", RTLD_LAZY);
+    Class rbsTargetCls = NSClassFromString(@"RBSTarget");
+    Class rbsProcIdCls = NSClassFromString(@"RBSProcessIdentifier");
+    Class rbsProcIdentityCls = NSClassFromString(@"RBSProcessIdentity");
+    Class rbsAssertionCls = NSClassFromString(@"RBSAssertion");
+    if (!rbsTargetCls || !rbsAssertionCls) {
+        return NO;
+    }
+
+    id target = nil;
+    if (pid > 0) {
+        if ([rbsTargetCls respondsToSelector:@selector(targetWithPid:)]) {
+            target = [rbsTargetCls targetWithPid:pid];
+        } else if (rbsProcIdCls && [rbsProcIdCls respondsToSelector:@selector(identifierWithPid:)] && [rbsTargetCls respondsToSelector:@selector(targetWithProcessIdentifier:)]) {
+            id procId = [rbsProcIdCls identifierWithPid:pid];
+            if (procId) {
+                target = [rbsTargetCls targetWithProcessIdentifier:procId];
+            }
+        }
+    }
+    if (!target && rbsProcIdentityCls && [rbsProcIdentityCls respondsToSelector:@selector(identityForEmbeddedApplicationIdentifier:)] && [rbsTargetCls respondsToSelector:@selector(targetWithProcessIdentity:)]) {
+        id identity = [rbsProcIdentityCls identityForEmbeddedApplicationIdentifier:@"com.ipforcall.app"];
+        if (identity) {
+            target = [rbsTargetCls targetWithProcessIdentity:identity];
+        }
+    }
+    if (!target) {
+        NSLog(@"[IPForCallTweak] Standby RBSAssertion failed: no valid RBSTarget for pid=%d", (int)pid);
+        return NO;
+    }
+
+    Class cpuCls = NSClassFromString(@"RBSCPUAccessGrant");
+    Class sleepCls = NSClassFromString(@"RBSPreventIdleSleepGrant");
+    Class jetsamCls = NSClassFromString(@"RBSJetsamPriorityGrant");
+    Class resistCls = NSClassFromString(@"RBSResistTerminationGrant");
+
+    id cpuUserInit = nil;
+    if (cpuCls) {
+        if ([cpuCls respondsToSelector:@selector(grantUserInitiated)]) {
+            cpuUserInit = [cpuCls grantUserInitiated];
+        } else if ([cpuCls respondsToSelector:@selector(grantWithUserInteractivity)]) {
+            cpuUserInit = [cpuCls grantWithUserInteractivity];
+        } else if ([cpuCls respondsToSelector:@selector(grant)]) {
+            cpuUserInit = [cpuCls grant];
+        }
+    }
+    id cpuBasic = (cpuCls && [cpuCls respondsToSelector:@selector(grant)]) ? [cpuCls grant] : cpuUserInit;
+    id idleSleep = (sleepCls && [sleepCls respondsToSelector:@selector(grant)]) ? [sleepCls grant] : nil;
+    id jetsam100 = (jetsamCls && [jetsamCls respondsToSelector:@selector(grantWithBand:)]) ? [jetsamCls grantWithBand:100] : nil;
+    id resist50 = (resistCls && [resistCls respondsToSelector:@selector(grantWithResistance:)]) ? [resistCls grantWithResistance:50] : nil;
+
+    NSMutableArray *tiers = [NSMutableArray array];
+
+    NSMutableArray *t0 = [NSMutableArray array];
+    if (cpuUserInit) [t0 addObject:cpuUserInit];
+    if (idleSleep) [t0 addObject:idleSleep];
+    if (jetsam100) [t0 addObject:jetsam100];
+    if (resist50) [t0 addObject:resist50];
+    if (t0.count > 0) [tiers addObject:t0];
+
+    NSMutableArray *t1 = [NSMutableArray array];
+    if (cpuUserInit) [t1 addObject:cpuUserInit];
+    if (idleSleep) [t1 addObject:idleSleep];
+    if (jetsam100) [t1 addObject:jetsam100];
+    if (t1.count > 0 && t1.count != t0.count) [tiers addObject:t1];
+
+    NSMutableArray *t2 = [NSMutableArray array];
+    if (cpuBasic) [t2 addObject:cpuBasic];
+    if (idleSleep) [t2 addObject:idleSleep];
+    if (t2.count > 0) [tiers addObject:t2];
+
+    for (NSUInteger idx = 0; idx < tiers.count; idx++) {
+        NSArray *attrs = tiers[idx];
+        id assertion = [(RBSAssertion *)[rbsAssertionCls alloc] initWithExplanation:@"IPForCallStandby" target:target attributes:attrs];
+        if (!assertion) continue;
+        NSError *err = nil;
+        BOOL ok = [assertion acquireWithError:&err];
+        NSLog(@"[IPForCallTweak] Standby RBSAssertion tier=%lu pid=%d acquired=%d err=%@", (unsigned long)idx, (int)pid, ok ? 1 : 0, err);
+        if (ok) {
+            gRbsAssertion = assertion;
+            gRbsTargetPid = pid;
+            return YES;
+        }
+        [assertion invalidate];
+    }
+
+    return NO;
+}
+
 static void ensureStandbyAssertion(void) {
-    if (gStandbyAssertion && [gStandbyAssertion valid]) return;
+    pid_t pid = readAppPid();
+    if (isRbsAssertionValid(gRbsAssertion) && (pid == 0 || gRbsTargetPid == pid)) {
+        return;
+    }
+    if (!gRbsAssertion && gStandbyAssertion && [gStandbyAssertion valid] && (pid == 0 || gRbsTargetPid == pid)) {
+        return;
+    }
     invalidateStandbyAssertion();
-    acquireStandbyAssertionStep(0);
+    if (!tryAcquireRbsStandbyAssertion(pid)) {
+        gRbsTargetPid = pid;
+        acquireBksFallbackStep(0);
+    }
 }
 
 static void startSpringBoardBtTimer(void) {

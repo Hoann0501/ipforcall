@@ -31,10 +31,15 @@ final class MainViewController: UIViewController {
 
     private var isServiceOn = false
     private var hasJoinedSignaling = false
+    private var hasFetchedIceServers = false
     private var isStealthActive = false
     private var viewerCount = 0
     private var callActiveTimer: DispatchSourceTimer?
+    private var iceRetryWorkItem: DispatchWorkItem?
+    private var iceRefreshTimer: DispatchSourceTimer?
     private var callStateToken: Int32 = NOTIFY_TOKEN_INVALID
+    private var serviceDesiredToken: Int32 = NOTIFY_TOKEN_INVALID
+    private var appPidToken: Int32 = NOTIFY_TOKEN_INVALID
     private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
 
     override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge {
@@ -60,8 +65,14 @@ final class MainViewController: UIViewController {
         setupUI()
         bindManagers()
         syncControlsFromSettings()
-        refreshStatusUI(statusText: "Đã tắt hoàn toàn")
+        refreshStatusUI(statusText: settings.serviceEnabled ? "Đang khôi phục dịch vụ..." : "Đã tắt hoàn toàn")
         registerBackgroundObservers()
+
+        if settings.serviceEnabled {
+            DispatchQueue.main.async { [weak self] in
+                self?.startServiceFlow(autoResume: true)
+            }
+        }
     }
 
     deinit {
@@ -361,58 +372,116 @@ final class MainViewController: UIViewController {
 
     @objc private func toggleServiceTapped() {
         if isServiceOn {
+            settings.serviceEnabled = false
+            settings.save()
             stopServiceCompletely()
         } else {
-            startServiceFlow()
+            startServiceFlow(autoResume: false)
         }
     }
 
-    private func startServiceFlow() {
+    private func startServiceFlow(autoResume: Bool = false) {
+        guard !isServiceOn else { return }
         powerButton.isEnabled = false
-        statusTitleLabel.text = "Đang kiểm tra quyền & kết nối..."
+        statusTitleLabel.text = autoResume ? "Đang tự khôi phục kết nối..." : "Đang kiểm tra quyền & kết nối..."
 
         requestMediaPermissions { [weak self] granted in
             guard let self = self else { return }
             self.powerButton.isEnabled = true
             if !granted {
-                self.statusTitleLabel.text = "Chưa có quyền Camera/Mic"
-                self.showAlert("Vui lòng cấp quyền Camera và Microphone trong Cài đặt iPhone để có thể bật từ xa khi khóa máy.")
+                self.settings.serviceEnabled = false
+                self.settings.save()
+                self.refreshStatusUI(statusText: "Chưa có quyền Camera/Mic")
+                if !autoResume {
+                    self.showAlert("Vui lòng cấp quyền Camera và Microphone trong Cài đặt iPhone để có thể bật từ xa khi khóa máy.")
+                }
                 return
             }
 
+            self.settings.serviceEnabled = true
+            self.settings.save()
             self.isServiceOn = true
             self.hasJoinedSignaling = false
+            self.hasFetchedIceServers = false
             self.startCallActiveHeartbeat()
             self.refreshStatusUI(statusText: "Đang kết nối máy chủ...")
             self.updatePreviewState()
 
-            self.signaling.fetchIceServers { [weak self] result in
-                DispatchQueue.main.async {
-                    guard let self = self, self.isServiceOn else { return }
-                    switch result {
-                    case .success(let servers):
-                        self.rtcManager.startService(iceServers: servers, previewRenderer: nil, settings: self.settings)
-                        self.updatePreviewState()
-                        self.signaling.connect()
-                    case .failure(let err):
-                        self.stopServiceCompletely()
-                        self.statusTitleLabel.text = "Lỗi kết nối: \(err.localizedDescription)"
+            let fallbackIce = [RTCIceServer(urlStrings: ["stun:stun.l.google.com:19302"])]
+            self.rtcManager.startService(iceServers: fallbackIce, previewRenderer: nil, settings: self.settings)
+            self.updatePreviewState()
+            self.signaling.connect()
+            self.fetchIceServersWithRetry(attempt: 0)
+        }
+    }
+
+    private func fetchIceServersWithRetry(attempt: Int) {
+        iceRetryWorkItem?.cancel()
+        iceRetryWorkItem = nil
+        guard isServiceOn else { return }
+
+        signaling.fetchIceServers { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self = self, self.isServiceOn else { return }
+                switch result {
+                case .success(let servers):
+                    self.hasFetchedIceServers = true
+                    self.rtcManager.updateIceServers(servers)
+                    self.scheduleIceRefreshTimer()
+                case .failure:
+                    let delays: [TimeInterval] = [3.0, 6.0, 10.0]
+                    let delay = delays[min(attempt, delays.count - 1)]
+                    let item = DispatchWorkItem { [weak self] in
+                        self?.fetchIceServersWithRetry(attempt: attempt + 1)
                     }
+                    self.iceRetryWorkItem = item
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
                 }
             }
         }
     }
 
+    private func scheduleIceRefreshTimer() {
+        iceRefreshTimer?.cancel()
+        iceRefreshTimer = nil
+        guard isServiceOn else { return }
+
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        timer.schedule(deadline: .now() + 21600.0, repeating: 21600.0, leeway: .seconds(60))
+        timer.setEventHandler { [weak self] in
+            DispatchQueue.main.async {
+                guard let self = self, self.isServiceOn else { return }
+                self.fetchIceServersWithRetry(attempt: 0)
+            }
+        }
+        timer.resume()
+        iceRefreshTimer = timer
+    }
+
     private func stopServiceCompletely() {
         isServiceOn = false
         hasJoinedSignaling = false
+        hasFetchedIceServers = false
         viewerCount = 0
+        iceRetryWorkItem?.cancel()
+        iceRetryWorkItem = nil
+        iceRefreshTimer?.cancel()
+        iceRefreshTimer = nil
         callActiveTimer?.cancel()
         callActiveTimer = nil
+        publishServiceDesired(false)
         publishCallStateTimestamp(false)
         if callStateToken != NOTIFY_TOKEN_INVALID {
             notify_cancel(callStateToken)
             callStateToken = NOTIFY_TOKEN_INVALID
+        }
+        if serviceDesiredToken != NOTIFY_TOKEN_INVALID {
+            notify_cancel(serviceDesiredToken)
+            serviceDesiredToken = NOTIFY_TOKEN_INVALID
+        }
+        if appPidToken != NOTIFY_TOKEN_INVALID {
+            notify_cancel(appPidToken)
+            appPidToken = NOTIFY_TOKEN_INVALID
         }
         postCallDarwin("com.ipforcall.call.ended")
         endBackgroundTaskIfNeeded()
@@ -466,6 +535,11 @@ final class MainViewController: UIViewController {
     @objc private func handleBecomeActive() {
         guard isServiceOn else { return }
         endBackgroundTaskIfNeeded()
+        publishServiceDesired(true)
+        publishAppPid()
+        publishCallStateTimestamp(true)
+        postCallDarwin("com.ipforcall.call.active")
+        signaling.verifyHealthOrReconnect()
         rtcManager.setAppBackgroundState(false)
         updatePreviewState()
     }
@@ -499,7 +573,27 @@ final class MainViewController: UIViewController {
         }
     }
 
+    private func publishServiceDesired(_ desired: Bool) {
+        if serviceDesiredToken == NOTIFY_TOKEN_INVALID {
+            notify_register_check("com.ipforcall.service.desired", &serviceDesiredToken)
+        }
+        if serviceDesiredToken != NOTIFY_TOKEN_INVALID {
+            notify_set_state(serviceDesiredToken, desired ? 1 : 0)
+        }
+    }
+
+    private func publishAppPid() {
+        if appPidToken == NOTIFY_TOKEN_INVALID {
+            notify_register_check("com.ipforcall.app.pid", &appPidToken)
+        }
+        if appPidToken != NOTIFY_TOKEN_INVALID {
+            notify_set_state(appPidToken, UInt64(max(0, Int64(getpid()))))
+        }
+    }
+
     private func startCallActiveHeartbeat() {
+        publishServiceDesired(true)
+        publishAppPid()
         publishCallStateTimestamp(true)
         postCallDarwin("com.ipforcall.call.active")
 
@@ -508,6 +602,8 @@ final class MainViewController: UIViewController {
         timer.schedule(deadline: .now() + 20.0, repeating: 20.0, leeway: .seconds(2))
         timer.setEventHandler { [weak self] in
             guard let self = self, self.isServiceOn else { return }
+            self.publishServiceDesired(true)
+            self.publishAppPid()
             self.publishCallStateTimestamp(true)
             self.postCallDarwin("com.ipforcall.call.active")
         }
@@ -516,6 +612,11 @@ final class MainViewController: UIViewController {
     }
 
     private func requestMediaPermissions(completion: @escaping (Bool) -> Void) {
+        if AVCaptureDevice.authorizationStatus(for: .video) == .authorized,
+           AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
+            completion(true)
+            return
+        }
         AVCaptureDevice.requestAccess(for: .video) { camOk in
             guard camOk else {
                 DispatchQueue.main.async { completion(false) }
@@ -582,6 +683,9 @@ extension MainViewController: SignalingClientDelegate {
 
     func signalingNetworkDidChange(_ client: SignalingClient, networkType: String) {
         rtcManager.handleNetworkTransition()
+        if isServiceOn && networkType != "Mất mạng" && !hasFetchedIceServers {
+            fetchIceServersWithRetry(attempt: 0)
+        }
     }
 }
 

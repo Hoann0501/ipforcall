@@ -56,12 +56,14 @@ struct CallSettings {
         return raw.isEmpty ? "CHANGE_ME_DEVICE_KEY" : raw
     }
 
+    var serviceEnabled: Bool
     var cameraEnabled: Bool
     var micEnabled: Bool
     var audioPlaybackEnabled: Bool
     var preset: QualityPreset
 
     private enum Keys {
+        static let serviceEnabled = "ipforcall.v2.serviceEnabled"
         static let cameraEnabled = "ipforcall.v2.cameraEnabled"
         static let micEnabled = "ipforcall.v2.micEnabled"
         static let audioPlaybackEnabled = "ipforcall.v2.audioPlaybackEnabled"
@@ -70,6 +72,7 @@ struct CallSettings {
 
     static func load() -> CallSettings {
         let ud = UserDefaults.standard
+        let svc = ud.object(forKey: Keys.serviceEnabled) as? Bool ?? false
         let cam = ud.object(forKey: Keys.cameraEnabled) as? Bool ?? false
         let mic = ud.object(forKey: Keys.micEnabled) as? Bool ?? false
         let audio = ud.object(forKey: Keys.audioPlaybackEnabled) as? Bool ?? false
@@ -77,6 +80,7 @@ struct CallSettings {
         let preset = QualityPreset(rawValue: presetRaw) ?? .p1080_30
 
         return CallSettings(
+            serviceEnabled: svc,
             cameraEnabled: cam,
             micEnabled: mic,
             audioPlaybackEnabled: audio,
@@ -86,6 +90,7 @@ struct CallSettings {
 
     func save() {
         let ud = UserDefaults.standard
+        ud.set(serviceEnabled, forKey: Keys.serviceEnabled)
         ud.set(cameraEnabled, forKey: Keys.cameraEnabled)
         ud.set(micEnabled, forKey: Keys.micEnabled)
         ud.set(audioPlaybackEnabled, forKey: Keys.audioPlaybackEnabled)
