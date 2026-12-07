@@ -79,6 +79,8 @@
     flipV: false,
     coverMode: false,
     hudHidden: false,
+    offeringSfu: false,
+    offeringSfuAt: 0,
     reconnectTimer: null,
     disconnectGraceTimer: null,
     statsTimer: null,
@@ -292,12 +294,15 @@
     } catch (e) {}
   }
 
-  function closePeerConnection() {
+  function closePeerConnection(skipServerNotify = false) {
     clearInterval(state.statsTimer);
     clearTimeout(state.disconnectGraceTimer);
     state.statsTimer = null;
     state.disconnectGraceTimer = null;
     state.pendingCandidates = [];
+    state.offeringSfu = false;
+    state.offeringSfuAt = 0;
+    const hadPc = Boolean(state.pc);
     if (state.dc) {
       try { state.dc.close(); } catch (e) {}
       state.dc = null;
@@ -305,6 +310,9 @@
     if (state.pc) {
       try { state.pc.close(); } catch (e) {}
       state.pc = null;
+    }
+    if (hadPc && !skipServerNotify && state.ws && state.ws.readyState === WebSocket.OPEN) {
+      state.ws.send(JSON.stringify({ type: 'viewer-close-media' }));
     }
     state.remoteVideoTrack = null;
     remoteVideo.srcObject = null;
@@ -375,6 +383,13 @@
       setConnStatus('Ngủ đông · Sẵn sàng', 'ok');
       videoStatsEl.textContent = 'Ngủ đông · 0 Mbps';
       return;
+    }
+
+    if (state.offeringSfu && Date.now() - state.offeringSfuAt > 10000) {
+      state.offeringSfu = false;
+    }
+    if (!state.pc && !state.offeringSfu && state.ws && state.ws.readyState === WebSocket.OPEN) {
+      connectViewerToSfu();
     }
 
     if (!camOn) {
@@ -463,7 +478,7 @@
   }
 
   function createPeerConnection() {
-    closePeerConnection();
+    closePeerConnection(true);
     const pc = new RTCPeerConnection({ iceServers: state.iceServers });
     state.pc = pc;
 
@@ -521,8 +536,8 @@
             if (state.pc && state.pc.connectionState !== 'connected' && state.ws && state.ws.readyState === WebSocket.OPEN) {
               const stillNeeds = state.hostState.cameraEnabled || state.hostState.micEnabled || state.hostState.audioPlaybackEnabled;
               if (stillNeeds) {
-                setConnStatus('Đang nối lại...', 'err');
-                state.ws.send(JSON.stringify({ type: 'request-offer' }));
+                setConnStatus('Đang nối lại SFU...', 'err');
+                connectViewerToSfu();
               }
             }
           }, 7000);
@@ -530,10 +545,8 @@
       } else if (st === 'failed') {
         clearTimeout(state.disconnectGraceTimer);
         state.disconnectGraceTimer = null;
-        setConnStatus('Đang nối lại...', 'err');
-        if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-          state.ws.send(JSON.stringify({ type: 'request-offer' }));
-        }
+        setConnStatus('Đang nối lại SFU...', 'err');
+        connectViewerToSfu();
       }
     };
 
@@ -554,31 +567,32 @@
           if (r.type === 'inbound-rtp' && r.kind === 'video') {
             width = r.frameWidth || 0;
             height = r.frameHeight || 0;
-            fps = Math.round(r.framesPerSecond || 0);
+            fps = Math.min(60, Math.max(0, Math.round(r.framesPerSecond || 0)));
             bytesRecv = r.bytesReceived || 0;
             ts = r.timestamp || Date.now();
           }
         });
 
-        let routeLabel = 'P2P';
+        let routeLabel = 'SFU';
         if (selectedPairId && stats.has(selectedPairId)) {
           const pair = stats.get(selectedPairId);
           const localC = candidates.get(pair.localCandidateId);
           const remoteC = candidates.get(pair.remoteCandidateId);
           if ((localC && localC.candidateType === 'relay') || (remoteC && remoteC.candidateType === 'relay')) {
-            routeLabel = 'TURN';
+            routeLabel = 'SFU·TURN';
           }
         }
 
-        let kbps = 0;
+        let kbpsText = '...';
         if (state.lastStatsTs > 0 && ts > state.lastStatsTs && bytesRecv >= state.lastBytesRecv) {
-          kbps = Math.round(((bytesRecv - state.lastBytesRecv) * 8) / (ts - state.lastStatsTs));
+          const kbps = Math.round(((bytesRecv - state.lastBytesRecv) * 8) / (ts - state.lastStatsTs));
+          kbpsText = `${(kbps / 1000).toFixed(1)} Mbps`;
         }
         state.lastBytesRecv = bytesRecv;
         state.lastStatsTs = ts;
 
         if (width && height) {
-          videoStatsEl.textContent = `${width}×${height} · ${fps}fps · ${(kbps / 1000).toFixed(1)} Mbps · ${routeLabel}`;
+          videoStatsEl.textContent = `${width}×${height} · ${fps}fps · ${kbpsText} · ${routeLabel}`;
         } else {
           videoStatsEl.textContent = `Đang chờ khung hình · ${routeLabel}`;
         }
@@ -586,6 +600,77 @@
     }, 2000);
 
     return pc;
+  }
+
+  function applyPreferredH264Codecs(videoTransceiver) {
+    if (!videoTransceiver || typeof videoTransceiver.setCodecPreferences !== 'function' || !RTCRtpReceiver.getCapabilities) {
+      return;
+    }
+    try {
+      const caps = RTCRtpReceiver.getCapabilities('video');
+      if (caps && caps.codecs) {
+        const isBase = (c) => c.mimeType.toLowerCase() === 'video/h264' && (c.sdpFmtpLine || '').toLowerCase().match(/profile-level-id=42(e0|00)/);
+        const h264Base = caps.codecs.filter(isBase);
+        const h264Other = caps.codecs.filter((c) => c.mimeType.toLowerCase() === 'video/h264' && !isBase(c));
+        const rest = caps.codecs.filter((c) => c.mimeType.toLowerCase() !== 'video/h264');
+        if (h264Base.length || h264Other.length) {
+          videoTransceiver.setCodecPreferences([...h264Base, ...h264Other, ...rest]);
+        }
+      }
+    } catch (e) {}
+  }
+
+  async function connectViewerToSfu() {
+    if (!state.hostOnline || !state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+    if (state.offeringSfu && Date.now() - state.offeringSfuAt < 10000) return;
+
+    state.offeringSfu = true;
+    state.offeringSfuAt = Date.now();
+    try {
+      const pc = createPeerConnection();
+      state.offeringSfu = true;
+      state.offeringSfuAt = Date.now();
+
+      const videoTransceiver = pc.addTransceiver('video', { direction: 'recvonly' });
+      applyPreferredH264Codecs(videoTransceiver);
+
+      const micTrack = state.localStream ? state.localStream.getAudioTracks()[0] : null;
+      if (micTrack) {
+        pc.addTransceiver(micTrack, { direction: 'sendrecv', streams: [state.localStream] });
+      } else {
+        pc.addTransceiver('audio', { direction: 'recvonly' });
+      }
+
+      const offer = await pc.createOffer();
+      const mungedSdp = tuneOpusInSdp(preferH264CodecInSdp(offer.sdp));
+      await pc.setLocalDescription({ type: 'offer', sdp: mungedSdp });
+
+      if (state.ws && state.ws.readyState === WebSocket.OPEN && state.pc === pc) {
+        state.ws.send(JSON.stringify({ type: 'viewer-offer', sdp: pc.localDescription.sdp }));
+      } else {
+        state.offeringSfu = false;
+      }
+    } catch (err) {
+      state.offeringSfu = false;
+      showToast('Lỗi tạo kết nối SFU: ' + err.message);
+    }
+  }
+
+  async function handleViewerAnswer(msg) {
+    state.offeringSfu = false;
+    state.offeringSfuAt = 0;
+    const pc = state.pc;
+    if (!pc || !msg.sdp) return;
+
+    await pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
+    while (state.pendingCandidates.length) {
+      const c = state.pendingCandidates.shift();
+      try { await pc.addIceCandidate(c); } catch (e) {}
+    }
+    if (typeof msg.micSlot === 'number' && msg.micSlot === -1 && state.localStream && !state.micMuted) {
+      showToast('Hiện đã đủ 4 Mic Web đang nói — bạn vẫn xem HD & nghe rõ');
+    }
+    renderHostControls();
   }
 
   async function handleOffer(msg) {
@@ -695,6 +780,7 @@
       if (msg.type === 'pong') return;
 
       if (msg.type === 'error') {
+        state.offeringSfu = false;
         showToast(msg.error || 'Lỗi Signaling');
         if (msg.code === 'INVALID_CREDENTIALS' || msg.code === 'ROOM_FULL' || msg.code === 'CREDENTIALS_CHANGED') {
           leaveRoom(msg.error);
@@ -728,6 +814,11 @@
       if (msg.type === 'host-state') {
         state.hostOnline = true;
         applyTelemetry(msg.state);
+        return;
+      }
+
+      if (msg.type === 'viewer-answer') {
+        await handleViewerAnswer(msg);
         return;
       }
 

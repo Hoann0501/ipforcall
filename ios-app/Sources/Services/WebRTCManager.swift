@@ -34,6 +34,8 @@ final class WebRTCManager: NSObject {
     weak var delegate: WebRTCManagerDelegate?
 
     private static let remoteAudioVolume: Double = 1.4
+    private static let sfuPeerId = "sfu"
+    private static let maxWebMicSlots = 4
 
     private let factory: RTCPeerConnectionFactory
     private let videoSource: RTCVideoSource
@@ -45,7 +47,7 @@ final class WebRTCManager: NSObject {
 
     private var iceServers: [RTCIceServer] = []
     private var activeViewerIds: Set<String> = []
-    private var peers: [String: PeerSession] = [:]
+    private var sfuSession: PeerSession?
     private weak var previewRenderer: RTCVideoRenderer?
     private var telemetryTimer: DispatchSourceTimer?
     private var audioDeactivateWorkItem: DispatchWorkItem?
@@ -57,7 +59,6 @@ final class WebRTCManager: NSObject {
     private final class PeerSession {
         let viewerId: String
         let pc: RTCPeerConnection
-        var dataChannel: RTCDataChannel?
         var pendingCandidates: [RTCIceCandidate] = []
         var hasRemoteDescription = false
         var iceRecoveryTimer: DispatchSourceTimer?
@@ -153,7 +154,7 @@ final class WebRTCManager: NSObject {
         telemetryTimer = nil
         setPreviewRenderer(nil)
         activeViewerIds.removeAll()
-        closeAllPeers()
+        closeSfuSession(notifyServer: true)
         cameraController.stop()
         scheduleStandbyAudioDeactivation()
         signaling.setStandbyMode(true)
@@ -189,17 +190,13 @@ final class WebRTCManager: NSObject {
         guard isServiceRunning else { return }
         activeViewerIds.insert(viewerId)
         delegate?.webrtcManager(self, didUpdateViewerCount: activeViewerIds.count)
+        // Only creates the single SFU PeerConnection if one is not already active.
         reconcileMediaPipeline()
         broadcastTelemetry()
     }
 
     func handleViewerLeft(_ viewerId: String) {
         activeViewerIds.remove(viewerId)
-        if let session = peers.removeValue(forKey: viewerId) {
-            session.iceRecoveryTimer?.cancel()
-            session.dataChannel?.close()
-            session.pc.close()
-        }
         delegate?.webrtcManager(self, didUpdateViewerCount: activeViewerIds.count)
         if isServiceRunning {
             reconcileMediaPipeline()
@@ -277,16 +274,18 @@ final class WebRTCManager: NSObject {
         guard isServiceRunning else { return }
         broadcastTelemetry()
         if isStandby { return }
-        for vId in activeViewerIds {
-            if let st = peers[vId]?.pc.iceConnectionState,
-               st == .disconnected || st == .failed || st == .closed {
-                createAndOfferPeer(for: vId)
+        if let session = sfuSession {
+            let st = session.pc.iceConnectionState
+            if st == .disconnected || st == .failed || st == .closed {
+                createAndOfferSfuPeer()
             }
+        } else {
+            createAndOfferSfuPeer()
         }
     }
 
     func handleAnswer(sdp: String, from viewerId: String) {
-        guard let session = peers[viewerId] else { return }
+        guard let session = sfuSession else { return }
         let remoteDesc = RTCSessionDescription(type: .answer, sdp: sdp)
         session.pc.setRemoteDescription(remoteDesc) { [weak self] err in
             guard err == nil else { return }
@@ -296,13 +295,15 @@ final class WebRTCManager: NSObject {
             for cand in pending {
                 session.pc.add(cand) { _ in }
             }
-            self?.applySenderParameters(for: session.pc)
-            self?.updateRemoteAudioPlayback()
+            DispatchQueue.main.async {
+                self?.applySenderParameters(for: session.pc)
+                self?.updateRemoteAudioPlayback()
+            }
         }
     }
 
     func handleRemoteIceCandidate(_ candidate: RTCIceCandidate, from viewerId: String) {
-        guard let session = peers[viewerId] else { return }
+        guard let session = sfuSession else { return }
         if !session.hasRemoteDescription {
             session.pendingCandidates.append(candidate)
             return
@@ -320,7 +321,7 @@ final class WebRTCManager: NSObject {
         if !needsMediaSession {
             localVideoTrack.isEnabled = false
             localAudioTrack.isEnabled = false
-            closeAllPeers()
+            closeSfuSession(notifyServer: true)
             cameraController.stop()
             scheduleStandbyAudioDeactivation()
             scheduleTelemetryTimer()
@@ -332,7 +333,6 @@ final class WebRTCManager: NSObject {
             return
         }
 
-        // Camera hardware management
         localVideoTrack.isEnabled = settings.cameraEnabled
         if settings.cameraEnabled {
             cameraController.start { [weak self] err in
@@ -345,9 +345,6 @@ final class WebRTCManager: NSObject {
             cameraController.stop()
         }
 
-        // Audio hardware management:
-        // Activate RTCAudioSession cleanly before creating PeerConnections when Mic or Loa is needed;
-        // toggle tracks seamlessly while PeerConnections exist, and deactivate AVAudioSession in full Standby.
         let needsAudio = settings.micEnabled || settings.audioPlaybackEnabled
         if needsAudio {
             activateAudioSessionForCall()
@@ -355,10 +352,8 @@ final class WebRTCManager: NSObject {
         localAudioTrack.isEnabled = settings.micEnabled
         updateRemoteAudioPlayback()
 
-        for vId in activeViewerIds {
-            if peers[vId] == nil {
-                createAndOfferPeer(for: vId)
-            }
+        if sfuSession == nil {
+            createAndOfferSfuPeer()
         }
         updateAllSenderParameters()
         scheduleTelemetryTimer()
@@ -367,7 +362,7 @@ final class WebRTCManager: NSObject {
         if settings.cameraEnabled { parts.append("Cam") }
         if settings.micEnabled { parts.append("Mic") }
         if settings.audioPlaybackEnabled { parts.append("Loa") }
-        delegate?.webrtcManager(self, didUpdateStatus: "Đang phát: \(parts.joined(separator: " + "))")
+        delegate?.webrtcManager(self, didUpdateStatus: "SFU HD · \(parts.joined(separator: " + "))")
     }
 
     private func activateAudioSessionForCall() {
@@ -393,28 +388,26 @@ final class WebRTCManager: NSObject {
         audioDeactivateWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
-            guard !self.isServiceRunning || (self.isStandby && self.peers.isEmpty) else { return }
+            guard !self.isServiceRunning || (self.isStandby && self.sfuSession == nil) else { return }
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
         audioDeactivateWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: item)
     }
 
-    private func closeAllPeers() {
-        for session in peers.values {
-            session.iceRecoveryTimer?.cancel()
-            session.dataChannel?.close()
-            session.pc.close()
+    private func closeSfuSession(notifyServer: Bool) {
+        if let existing = sfuSession {
+            sfuSession = nil
+            existing.iceRecoveryTimer?.cancel()
+            existing.pc.close()
+            if notifyServer {
+                signaling.sendHostCloseMedia()
+            }
         }
-        peers.removeAll()
     }
 
-    private func createAndOfferPeer(for viewerId: String) {
-        if let existing = peers.removeValue(forKey: viewerId) {
-            existing.iceRecoveryTimer?.cancel()
-            existing.dataChannel?.close()
-            existing.pc.close()
-        }
+    private func createAndOfferSfuPeer() {
+        closeSfuSession(notifyServer: false)
 
         let config = RTCConfiguration()
         config.iceServers = iceServers
@@ -424,26 +417,29 @@ final class WebRTCManager: NSObject {
         let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
         guard let pc = factory.peerConnection(with: config, constraints: constraints, delegate: self) else { return }
 
-        let session = PeerSession(viewerId: viewerId, pc: pc)
-        peers[viewerId] = session
+        let session = PeerSession(viewerId: Self.sfuPeerId, pc: pc)
+        sfuSession = session
 
+        // Transceiver 0: Video sendOnly (single stream to SFU)
         let videoInit = RTCRtpTransceiverInit()
         videoInit.direction = .sendOnly
         videoInit.streamIds = ["stream0"]
         pc.addTransceiver(with: localVideoTrack, init: videoInit)
 
-        let audioInit = RTCRtpTransceiverInit()
-        audioInit.direction = .sendRecv
-        audioInit.streamIds = ["stream0"]
-        pc.addTransceiver(with: localAudioTrack, init: audioInit)
-        applySenderParameters(for: pc)
+        // Transceiver 1: Audio slot 0 (sends iPhone mic + receives Web mic slot 0)
+        let audioInit0 = RTCRtpTransceiverInit()
+        audioInit0.direction = .sendRecv
+        audioInit0.streamIds = ["stream0"]
+        pc.addTransceiver(with: localAudioTrack, init: audioInit0)
 
-        let dcConfig = RTCDataChannelConfiguration()
-        dcConfig.isOrdered = true
-        if let dc = pc.dataChannel(forLabel: "control", configuration: dcConfig) {
-            dc.delegate = self
-            session.dataChannel = dc
+        // Transceivers 2..4: Receive Web mic slots 1..3 concurrently (no renegotiation needed)
+        for _ in 1..<Self.maxWebMicSlots {
+            let rxInit = RTCRtpTransceiverInit()
+            rxInit.direction = .recvOnly
+            pc.addTransceiver(of: .audio, init: rxInit)
         }
+
+        applySenderParameters(for: pc)
 
         let offerConstraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
         pc.offer(for: offerConstraints) { [weak self] sdp, error in
@@ -452,25 +448,24 @@ final class WebRTCManager: NSObject {
             let preferredSdp = RTCSessionDescription(type: .offer, sdp: tunedSdp)
             pc.setLocalDescription(preferredSdp) { err in
                 guard err == nil else { return }
-                self.signaling.sendOffer(sdp: preferredSdp.sdp, to: viewerId)
+                self.signaling.sendOffer(sdp: preferredSdp.sdp, to: Self.sfuPeerId)
             }
         }
     }
 
     private func updateRemoteAudioPlayback() {
+        guard let session = sfuSession else { return }
         let vol = settings.audioPlaybackEnabled ? Self.remoteAudioVolume : 0.0
-        for session in peers.values {
-            for receiver in session.pc.receivers {
-                if let audioTrack = receiver.track as? RTCAudioTrack {
-                    audioTrack.isEnabled = settings.audioPlaybackEnabled
-                    audioTrack.source.volume = vol
-                }
+        for receiver in session.pc.receivers {
+            if let audioTrack = receiver.track as? RTCAudioTrack {
+                audioTrack.isEnabled = settings.audioPlaybackEnabled
+                audioTrack.source.volume = vol
             }
         }
     }
 
     private func updateAllSenderParameters() {
-        for session in peers.values {
+        if let session = sfuSession {
             applySenderParameters(for: session.pc)
         }
     }
@@ -489,15 +484,17 @@ final class WebRTCManager: NSObject {
 
         guard let videoSender = pc.senders.first(where: { $0.track?.kind == kRTCMediaStreamTrackKindVideo }) else { return }
         let params = videoSender.parameters
-        params.degradationPreference = NSNumber(value: RTCDegradationPreference.maintainFramerate.rawValue)
+        // Lock resolution so WebRTC will never downscale 720p/1080p to 360p on 4G fluctuations.
+        params.degradationPreference = NSNumber(value: RTCDegradationPreference.maintainResolution.rawValue)
         let effectiveFps = min(settings.preset.fps, telemetryMonitor.recommendedFpsCap ?? settings.preset.fps)
         for enc in params.encodings {
             enc.isActive = true
-            enc.minBitrateBps = NSNumber(value: 450_000)
+            enc.scaleResolutionDownBy = NSNumber(value: 1.0)
+            enc.minBitrateBps = NSNumber(value: settings.preset.minBitrateBps)
             enc.maxBitrateBps = NSNumber(value: settings.preset.maxBitrateBps)
             enc.maxFramerate = NSNumber(value: effectiveFps)
-            enc.bitratePriority = 1.0
-            enc.networkPriority = .medium
+            enc.bitratePriority = 2.0
+            enc.networkPriority = .high
         }
         videoSender.parameters = params
     }
@@ -570,6 +567,18 @@ final class WebRTCManager: NSObject {
         let existing = Array(mParts.dropFirst(3))
         let ordered = preferred.filter { existing.contains($0) } + existing.filter { !preferred.contains($0) }
         lines[mIndex] = (header + ordered).joined(separator: " ")
+
+        for idx in 0..<lines.count where lines[idx].hasPrefix("a=fmtp:") {
+            let parts = lines[idx].dropFirst("a=fmtp:".count).split(separator: " ")
+            if let pt = parts.first, h264Pts.contains(String(pt)) {
+                var l = lines[idx]
+                if !l.contains("x-google-start-bitrate=") { l += ";x-google-start-bitrate=1600" }
+                if !l.contains("x-google-min-bitrate=") { l += ";x-google-min-bitrate=900" }
+                if !l.contains("x-google-max-bitrate=") { l += ";x-google-max-bitrate=3200" }
+                lines[idx] = l
+            }
+        }
+
         return lines.joined(separator: "\r\n")
     }
 
@@ -615,29 +624,6 @@ final class WebRTCManager: NSObject {
             "btBatteryCharging": btBat?.charging ?? false
         ]
         signaling.sendHostState(payload)
-        sendControlJSON(payload)
-    }
-
-    private func sendControlJSON(_ dict: [String: Any], to viewerId: String? = nil) {
-        guard let data = try? JSONSerialization.data(withJSONObject: dict) else { return }
-        let buffer = RTCDataBuffer(data: data, isBinary: false)
-        if let vId = viewerId {
-            _ = peers[vId]?.dataChannel?.sendData(buffer)
-            return
-        }
-        for session in peers.values {
-            if session.dataChannel?.readyState == .open {
-                _ = session.dataChannel?.sendData(buffer)
-            }
-        }
-    }
-
-    private func viewerId(for pc: RTCPeerConnection) -> String? {
-        return peers.first(where: { $0.value.pc === pc })?.key
-    }
-
-    private func viewerId(for dc: RTCDataChannel) -> String? {
-        return peers.first(where: { $0.value.dataChannel === dc })?.key
     }
 }
 
@@ -668,15 +654,15 @@ extension WebRTCManager: RTCPeerConnectionDelegate {
             guard let self = self,
                   self.isServiceRunning,
                   !self.isStandby,
-                  let vId = self.viewerId(for: peerConnection),
-                  let session = self.peers[vId] else { return }
+                  let session = self.sfuSession,
+                  session.pc === peerConnection else { return }
             switch newState {
             case .connected, .completed:
                 session.iceRecoveryTimer?.cancel()
                 session.iceRecoveryTimer = nil
-                self.delegate?.webrtcManager(self, didUpdateStatus: "Đang truyền P2P")
+                self.delegate?.webrtcManager(self, didUpdateStatus: "Đang truyền SFU HD")
             case .disconnected:
-                self.delegate?.webrtcManager(self, didUpdateStatus: "Mạng dao động, đang giữ kết nối...")
+                self.delegate?.webrtcManager(self, didUpdateStatus: "Mạng dao động, đang giữ kết nối SFU...")
                 if session.iceRecoveryTimer == nil {
                     let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.main)
                     timer.schedule(deadline: .now() + 6.0)
@@ -684,11 +670,12 @@ extension WebRTCManager: RTCPeerConnectionDelegate {
                         guard let self = self,
                               self.isServiceRunning,
                               !self.isStandby,
-                              let s = self.peers[vId] else { return }
+                              let s = self.sfuSession,
+                              s.pc === peerConnection else { return }
                         s.iceRecoveryTimer = nil
                         let st = s.pc.iceConnectionState
                         if st == .disconnected || st == .failed {
-                            self.createAndOfferPeer(for: vId)
+                            self.createAndOfferSfuPeer()
                         }
                     }
                     timer.resume()
@@ -697,8 +684,8 @@ extension WebRTCManager: RTCPeerConnectionDelegate {
             case .failed:
                 session.iceRecoveryTimer?.cancel()
                 session.iceRecoveryTimer = nil
-                self.delegate?.webrtcManager(self, didUpdateStatus: "Đang nối lại đường truyền...")
-                self.createAndOfferPeer(for: vId)
+                self.delegate?.webrtcManager(self, didUpdateStatus: "Đang nối lại đường truyền SFU...")
+                self.createAndOfferSfuPeer()
             default:
                 break
             }
@@ -708,28 +695,11 @@ extension WebRTCManager: RTCPeerConnectionDelegate {
     func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceGatheringState) {}
 
     func peerConnection(_ peerConnection: RTCPeerConnection, didGenerate candidate: RTCIceCandidate) {
-        guard let vId = viewerId(for: peerConnection) else { return }
-        signaling.sendIceCandidate(candidate, to: vId)
+        guard let session = sfuSession, session.pc === peerConnection else { return }
+        signaling.sendIceCandidate(candidate, to: Self.sfuPeerId)
     }
 
     func peerConnection(_ peerConnection: RTCPeerConnection, didRemove candidates: [RTCIceCandidate]) {}
 
     func peerConnection(_ peerConnection: RTCPeerConnection, didOpen dataChannel: RTCDataChannel) {}
-}
-
-extension WebRTCManager: RTCDataChannelDelegate {
-    func dataChannelDidChangeState(_ dataChannel: RTCDataChannel) {
-        if dataChannel.readyState == .open {
-            DispatchQueue.main.async { [weak self] in
-                self?.broadcastTelemetry()
-            }
-        }
-    }
-
-    func dataChannel(_ dataChannel: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {
-        guard !buffer.isBinary,
-              let vId = viewerId(for: dataChannel),
-              let json = try? JSONSerialization.jsonObject(with: buffer.data) as? [String: Any] else { return }
-        handleRemoteControl(json, from: vId)
-    }
 }

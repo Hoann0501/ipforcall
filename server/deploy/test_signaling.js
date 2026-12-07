@@ -169,9 +169,35 @@ function connectTestWs(port) {
   });
 }
 
+async function startMockSfu() {
+  const calls = [];
+  const mockServer = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      let body = {};
+      try { body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}; } catch (e) {}
+      calls.push({ url: req.url, body });
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/sfu/host/offer') {
+        res.end(JSON.stringify({ ok: true, sdp: 'v=0\r\nm=video 9 RTP/SAVPF 96\r\na=recvonly\r\n' }));
+      } else if (req.url === '/sfu/viewer/offer') {
+        res.end(JSON.stringify({ ok: true, sdp: 'v=0\r\nm=video 9 RTP/SAVPF 96\r\na=sendonly\r\n', micSlot: 0 }));
+      } else if (req.url === '/healthz') {
+        res.end(JSON.stringify({ ok: true, service: 'ipforcall-sfu' }));
+      } else {
+        res.end(JSON.stringify({ ok: true }));
+      }
+    });
+  });
+  await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+  return { mockServer, sfuUrl: `http://127.0.0.1:${mockServer.address().port}`, calls };
+}
+
 async function main() {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ipforcall-test-'));
-  const { server } = createAppServer({ configStoreOptions: { dataDir: tempDir } });
+  const { mockServer, sfuUrl, calls } = await startMockSfu();
+  const { server } = createAppServer({ sfuUrl, configStoreOptions: { dataDir: tempDir } });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const port = server.address().port;
 
@@ -180,6 +206,7 @@ async function main() {
     const health = await httpRequest(port, 'GET', '/healthz');
     assert.strictEqual(health.status, 200);
     assert.strictEqual(health.json.ok, true);
+    assert.strictEqual(health.json.sfuMode, true);
     assert.strictEqual(health.json.hostOnline, false);
 
     const html = await httpRequest(port, 'GET', '/');
@@ -262,18 +289,27 @@ async function main() {
     const hsRecv = await viewer1.nextMessage((m) => m.type === 'host-state', 2500, 'hsRecv');
     assert.strictEqual(hsRecv.state.cameraEnabled, true);
 
-    // WebRTC SDP + ICE relay
-    host.send({ type: 'offer', targetId: v1Joined.peerId, sdp: 'v=0\r\nm=video 9 RTP/SAVPF 96\r\n' });
-    const offerRecv = await viewer1.nextMessage((m) => m.type === 'offer', 2500, 'offerRecv');
-    assert(offerRecv.sdp.includes('m=video'));
+    // SFU SDP + ICE signaling verification
+    host.send({ type: 'offer', targetId: 'sfu', sdp: 'v=0\r\nm=video 9 RTP/SAVPF 96\r\n' });
+    const hostSfuAns = await host.nextMessage((m) => m.type === 'answer' && m.fromId === 'sfu', 2500, 'hostSfuAns');
+    assert(hostSfuAns.sdp.includes('m=video'));
 
-    viewer1.send({ type: 'answer', sdp: 'v=0\r\nanswer\r\n' });
-    const answerRecv = await host.nextMessage((m) => m.type === 'answer', 2500, 'answerRecv');
-    assert.strictEqual(answerRecv.fromId, v1Joined.peerId);
+    viewer1.send({ type: 'viewer-offer', sdp: 'v=0\r\nm=video 9 RTP/SAVPF 96\r\na=recvonly\r\n' });
+    const v1SfuAns = await viewer1.nextMessage((m) => m.type === 'viewer-answer', 2500, 'v1SfuAns');
+    assert(v1SfuAns.sdp.includes('m=video'));
+    assert.strictEqual(v1SfuAns.micSlot, 0);
 
-    viewer1.send({ type: 'ice', candidate: { candidate: 'candidate:1', sdpMid: '0', sdpMLineIndex: 0 } });
-    const iceRecv = await host.nextMessage((m) => m.type === 'ice', 2500, 'iceRecv');
-    assert.strictEqual(iceRecv.candidate.candidate, 'candidate:1');
+    host.send({ type: 'ice', targetId: 'sfu', candidate: { candidate: 'candidate:h1', sdpMid: '0', sdpMLineIndex: 0 } });
+    viewer1.send({ type: 'ice', candidate: { candidate: 'candidate:v1', sdpMid: '0', sdpMLineIndex: 0 } });
+    await new Promise((r) => setTimeout(r, 60));
+    assert(calls.some((c) => c.url === '/sfu/host/ice' && c.body.candidate.candidate === 'candidate:h1'), 'Expected /sfu/host/ice');
+    assert(calls.some((c) => c.url === '/sfu/viewer/ice' && c.body.viewerId === v1Joined.peerId), 'Expected /sfu/viewer/ice');
+
+    host.send({ type: 'host-close-media' });
+    viewer1.send({ type: 'viewer-close-media' });
+    await new Promise((r) => setTimeout(r, 60));
+    assert(calls.some((c) => c.url === '/sfu/host/close'), 'Expected /sfu/host/close');
+    assert(calls.some((c) => c.url === '/sfu/viewer/close' && c.body.viewerId === v1Joined.peerId), 'Expected /sfu/viewer/close');
 
     // 6. Admin updates room credentials -> kicks viewer1 without disconnecting host
     const updateCreds = await httpRequest(port, 'POST', '/api/admin/room-credentials', {
@@ -330,9 +366,10 @@ async function main() {
     viewerB.close();
     viewerC.close();
 
-    console.log('ALL V2 SIGNALING, STANDBY & ADMIN TESTS PASSED!');
+    console.log('ALL V3 SFU, STANDBY & ADMIN TESTS PASSED!');
   } finally {
     server.close();
+    mockServer.close();
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
 }

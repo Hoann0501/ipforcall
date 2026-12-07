@@ -159,6 +159,10 @@ final class SignalingClient: NSObject {
         sendJSON(["type": "host-state", "state": state])
     }
 
+    func sendHostCloseMedia() {
+        sendJSON(["type": "host-close-media"])
+    }
+
     func sendOffer(sdp: String, to viewerId: String) {
         sendJSON(["type": "offer", "targetId": viewerId, "sdp": sdp])
     }

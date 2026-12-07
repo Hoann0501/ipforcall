@@ -7,6 +7,9 @@ server/deploy/.deploy.env
 *.env
 !.env.example
 !server/deploy/.deploy.env.example
+server/bin/
+sfu/ipforcall-sfu
+sfu/ipforcall-sfu.exe
 *.sqlite*
 *.pem
 *_backups/

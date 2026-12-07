@@ -25,9 +25,9 @@ function verifyHostDeviceKey(provided) {
 }
 
 function getMaxViewers() {
-  const parsed = parseInt(process.env.MAX_VIEWERS || '2', 10);
-  if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 8) return parsed;
-  return 2;
+  const parsed = parseInt(process.env.MAX_VIEWERS || '8', 10);
+  if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 12) return parsed;
+  return 8;
 }
 
 function encodeWsFrame(opcode, payloadBuf) {
@@ -234,7 +234,7 @@ function createWsPeer(socket) {
   return peer;
 }
 
-function createSignalingState({ configStore }) {
+function createSignalingState({ configStore, sfuClient = null }) {
   const peers = new Set();
   const viewers = new Map();
   let host = null;
@@ -247,11 +247,17 @@ function createSignalingState({ configStore }) {
     if (peer.role === 'host' && host === peer) {
       host = null;
       lastHostState = null;
+      if (sfuClient && sfuClient.enabled) {
+        sfuClient.hostClose().catch(() => {});
+      }
       for (const viewer of viewers.values()) {
         viewer.sendJson({ type: 'host-offline' });
       }
     } else if (peer.role === 'viewer' && viewers.has(peer.id)) {
       viewers.delete(peer.id);
+      if (sfuClient && sfuClient.enabled) {
+        sfuClient.viewerClose(peer.id).catch(() => {});
+      }
       if (host) {
         host.sendJson({ type: 'viewer-left', viewerId: peer.id });
       }
@@ -398,11 +404,63 @@ function createSignalingState({ configStore }) {
       return;
     }
 
+    if (type === 'host-close-media' && peer.role === 'host') {
+      if (sfuClient && sfuClient.enabled) {
+        sfuClient.hostClose().catch(() => {});
+      }
+      return;
+    }
+
+    if (type === 'viewer-close-media' && peer.role === 'viewer') {
+      if (sfuClient && sfuClient.enabled) {
+        sfuClient.viewerClose(peer.id).catch(() => {});
+      }
+      return;
+    }
+
     if (type === 'offer' && peer.role === 'host') {
-      const target = viewers.get(String(msg.targetId || ''));
+      const targetId = String(msg.targetId || '');
+      if (targetId === 'sfu' && sfuClient && sfuClient.enabled) {
+        sfuClient.hostOffer(msg.sdp)
+          .then((res) => {
+            if (!peer.closed && peer.joined && peer.role === 'host') {
+              peer.sendJson({ type: 'answer', fromId: 'sfu', sdp: res.sdp });
+            }
+          })
+          .catch((err) => {
+            if (!peer.closed) {
+              peer.sendJson({ type: 'error', code: 'SFU_ERROR', error: err.message });
+            }
+          });
+        return;
+      }
+      const target = viewers.get(targetId);
       if (target) {
         target.sendJson({ type: 'offer', fromId: peer.id, sdp: msg.sdp });
       }
+      return;
+    }
+
+    if (type === 'viewer-offer' && peer.role === 'viewer') {
+      if (!sfuClient || !sfuClient.enabled) {
+        peer.sendJson({ type: 'error', code: 'SFU_DISABLED', error: 'SFU chưa được bật trên máy chủ.' });
+        return;
+      }
+      sfuClient.viewerOffer(peer.id, msg.sdp)
+        .then((res) => {
+          if (!peer.closed && peer.joined && peer.role === 'viewer') {
+            peer.sendJson({
+              type: 'viewer-answer',
+              sdp: res.sdp,
+              micSlot: typeof res.micSlot === 'number' ? res.micSlot : -1
+            });
+          }
+        })
+        .catch((err) => {
+          if (!peer.closed) {
+            peer.sendJson({ type: 'error', code: 'SFU_ERROR', error: err.message });
+          }
+        });
       return;
     }
 
@@ -415,12 +473,23 @@ function createSignalingState({ configStore }) {
 
     if (type === 'ice') {
       if (peer.role === 'host') {
-        const target = viewers.get(String(msg.targetId || ''));
+        const targetId = String(msg.targetId || '');
+        if (targetId === 'sfu' && sfuClient && sfuClient.enabled) {
+          sfuClient.hostIce(msg.candidate).catch(() => {});
+          return;
+        }
+        const target = viewers.get(targetId);
         if (target) {
           target.sendJson({ type: 'ice', fromId: peer.id, candidate: msg.candidate });
         }
-      } else if (peer.role === 'viewer' && host) {
-        host.sendJson({ type: 'ice', fromId: peer.id, candidate: msg.candidate });
+      } else if (peer.role === 'viewer') {
+        if (sfuClient && sfuClient.enabled && !msg.targetId) {
+          sfuClient.viewerIce(peer.id, msg.candidate).catch(() => {});
+          return;
+        }
+        if (host) {
+          host.sendJson({ type: 'ice', fromId: peer.id, candidate: msg.candidate });
+        }
       }
     }
   }
@@ -431,6 +500,9 @@ function createSignalingState({ configStore }) {
       viewers.delete(viewer.id);
       viewer.joined = false;
       viewer.role = null;
+      if (sfuClient && sfuClient.enabled) {
+        sfuClient.viewerClose(viewer.id).catch(() => {});
+      }
       viewer.sendJson({
         type: 'error',
         code: 'CREDENTIALS_CHANGED',

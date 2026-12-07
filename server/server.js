@@ -7,6 +7,7 @@ const crypto = require('crypto');
 const { loadEnv } = require('./env');
 const { createConfigStore } = require('./configStore');
 const { createSignalingState } = require('./signaling');
+const { createSfuClient } = require('./sfuClient');
 
 loadEnv();
 
@@ -122,7 +123,8 @@ function serveStaticFile(res, filePath) {
 
 function createAppServer(options = {}) {
   const configStore = options.configStore || createConfigStore(options.configStoreOptions);
-  const signaling = createSignalingState({ configStore });
+  const sfuClient = options.sfuClient || createSfuClient({ sfuUrl: options.sfuUrl });
+  const signaling = createSignalingState({ configStore, sfuClient });
   const startedAt = Date.now();
 
   const server = http.createServer(async (req, res) => {
@@ -141,6 +143,7 @@ function createAppServer(options = {}) {
           ok: true,
           service: 'ipforcall',
           uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
+          sfuMode: Boolean(sfuClient && sfuClient.enabled),
           hostOnline: stats.hostOnline,
           viewersCount: stats.viewersCount,
           hostStandby: stats.hostStandby

@@ -22,7 +22,11 @@ TURN_HOST=${TURN_DOMAIN}
 TURN_PORT=3478
 TURN_SECRET=${SECRET}
 TURN_TTL_SECONDS=43200
-MAX_VIEWERS=2
+MAX_VIEWERS=8
+SFU_PUBLIC_IP=${VPS_IP}
+SFU_PORT=40000
+SFU_HTTP_ADDR=127.0.0.1:8789
+SFU_URL=http://127.0.0.1:8789
 DEFAULT_PIN=
 HOST_DEVICE_KEY=${HOST_DEVICE_KEY_ARG:-CHANGE_ME_DEVICE_KEY}
 EOF
@@ -30,6 +34,27 @@ EOF
   echo "[SETUP] Created $ENV_FILE with fresh TURN_SECRET."
 else
   echo "[SETUP] Preserved existing $ENV_FILE."
+fi
+
+upsert_env() {
+  local k="$1"
+  local v="$2"
+  if [ -z "$v" ]; then return 0; fi
+  if grep -qE "^${k}=" "$ENV_FILE"; then
+    sed -i "s|^${k}=.*|${k}=${v}|" "$ENV_FILE"
+  else
+    echo "${k}=${v}" >> "$ENV_FILE"
+  fi
+}
+
+upsert_env "SFU_PUBLIC_IP" "${VPS_IP}"
+upsert_env "SFU_PORT" "40000"
+upsert_env "SFU_HTTP_ADDR" "127.0.0.1:8789"
+upsert_env "SFU_URL" "http://127.0.0.1:8789"
+upsert_env "MAX_VIEWERS" "8"
+
+if [ -f "$APP_DIR/ipforcall-sfu" ]; then
+  chmod +x "$APP_DIR/ipforcall-sfu"
 fi
 
 if [ -n "$HOST_DEVICE_KEY_ARG" ]; then
@@ -86,12 +111,14 @@ systemctl enable coturn >/dev/null 2>&1 || true
 systemctl restart coturn
 echo "[SETUP] coturn configured and running on port 3478."
 
-# 3. Open TURN ports in UFW if UFW is active
+# 3. Open TURN and SFU ports in UFW if UFW is active
 if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
   ufw allow 3478/tcp >/dev/null 2>&1 || true
   ufw allow 3478/udp >/dev/null 2>&1 || true
+  ufw allow 40000/tcp >/dev/null 2>&1 || true
+  ufw allow 40000/udp >/dev/null 2>&1 || true
   ufw allow 49152:49352/udp >/dev/null 2>&1 || true
-  echo "[SETUP] UFW rules added for coturn."
+  echo "[SETUP] UFW rules added for coturn & SFU."
 fi
 
 # 4. Safely append Caddy site block for DOMAIN without disturbing other sites

@@ -26,11 +26,19 @@ enum QualityPreset: String, CaseIterable {
         }
     }
 
+    var minBitrateBps: Int {
+        switch self {
+        case .p1080_30: return 1_200_000
+        case .p1080_20: return 1_000_000
+        case .p720_20:  return 800_000
+        }
+    }
+
     var maxBitrateBps: Int {
         switch self {
-        case .p1080_30: return 2_500_000
-        case .p1080_20: return 1_800_000
-        case .p720_20:  return 1_000_000
+        case .p1080_30: return 3_000_000
+        case .p1080_20: return 2_200_000
+        case .p720_20:  return 1_500_000
         }
     }
 
