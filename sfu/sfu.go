@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"strings"
 	"sync"
@@ -68,9 +69,70 @@ type SFUServer struct {
 	audioPackets atomic.Uint64
 }
 
+func registerSFUCodecs(me *webrtc.MediaEngine) error {
+	// Register ONLY Opus 48kHz so browsers/iOS munging a=fmtp (maxaveragebitrate/ptime)
+	// never fall back to PCMU 8000 Hz or G722.
+	if err := me.RegisterCodec(webrtc.RTPCodecParameters{
+		RTPCodecCapability: webrtc.RTPCodecCapability{
+			MimeType:  webrtc.MimeTypeOpus,
+			ClockRate: 48000,
+			Channels:  2,
+			RTCPFeedback: []webrtc.RTCPFeedback{
+				{Type: webrtc.TypeRTCPFBTransportCC},
+			},
+		},
+		PayloadType: 111,
+	}, webrtc.RTPCodecTypeAudio); err != nil {
+		return err
+	}
+
+	videoFeedback := []webrtc.RTCPFeedback{
+		{Type: "goog-remb"},
+		{Type: "ccm", Parameter: "fir"},
+		{Type: "nack"},
+		{Type: "nack", Parameter: "pli"},
+		{Type: webrtc.TypeRTCPFBTransportCC},
+	}
+
+	// Register ONLY H264 Constrained Baseline profiles + RTX so iOS hardware H264 is always selected.
+	for _, item := range []struct {
+		fmtp string
+		pt   webrtc.PayloadType
+		rtx  webrtc.PayloadType
+	}{
+		{"level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f", 106, 107},
+		{"level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f", 102, 103},
+		{"level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42e01f", 108, 109},
+		{"level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42001f", 104, 105},
+	} {
+		if err := me.RegisterCodec(webrtc.RTPCodecParameters{
+			RTPCodecCapability: webrtc.RTPCodecCapability{
+				MimeType:     webrtc.MimeTypeH264,
+				ClockRate:    90000,
+				SDPFmtpLine:  item.fmtp,
+				RTCPFeedback: videoFeedback,
+			},
+			PayloadType: item.pt,
+		}, webrtc.RTPCodecTypeVideo); err != nil {
+			return err
+		}
+		if err := me.RegisterCodec(webrtc.RTPCodecParameters{
+			RTPCodecCapability: webrtc.RTPCodecCapability{
+				MimeType:  webrtc.MimeTypeRTX,
+				ClockRate: 90000,
+				SDPFmtpLine: fmt.Sprintf("apt=%d", item.pt),
+			},
+			PayloadType: item.rtx,
+		}, webrtc.RTPCodecTypeVideo); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func NewSFUServer(cfg SFUConfig) (*SFUServer, error) {
 	me := &webrtc.MediaEngine{}
-	if err := me.RegisterDefaultCodecs(); err != nil {
+	if err := registerSFUCodecs(me); err != nil {
 		return nil, fmt.Errorf("register codecs: %w", err)
 	}
 
@@ -111,15 +173,13 @@ func NewSFUServer(cfg SFUConfig) (*SFUServer, error) {
 	)
 
 	h264Cap := webrtc.RTPCodecCapability{
-		MimeType:    webrtc.MimeTypeH264,
-		ClockRate:   90000,
-		SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+		MimeType:  webrtc.MimeTypeH264,
+		ClockRate: 90000,
 	}
 	opusCap := webrtc.RTPCodecCapability{
-		MimeType:    webrtc.MimeTypeOpus,
-		ClockRate:   48000,
-		Channels:    2,
-		SDPFmtpLine: "minptime=10;useinbandfec=1",
+		MimeType:  webrtc.MimeTypeOpus,
+		ClockRate: 48000,
+		Channels:  2,
 	}
 
 	hostVideoTrack, err := webrtc.NewTrackLocalStaticRTP(h264Cap, "ipfc-video", "ipfc-host")
@@ -248,6 +308,7 @@ func (s *SFUServer) HandleHostOffer(offerSDP string) (string, error) {
 	}
 
 	pc.OnTrack(func(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
+		log.Printf("[IPForCall-SFU] Host %s track started: codec=%s rate=%d ssrc=%d", track.Kind(), track.Codec().MimeType, track.Codec().ClockRate, track.SSRC())
 		switch track.Kind() {
 		case webrtc.RTPCodecTypeVideo:
 			ssrc := uint32(track.SSRC())
@@ -433,6 +494,7 @@ func (s *SFUServer) HandleViewerOffer(viewerID, offerSDP string) (string, int, e
 		if track.Kind() != webrtc.RTPCodecTypeAudio {
 			return
 		}
+		log.Printf("[IPForCall-SFU] Viewer %s audio track started: codec=%s rate=%d micSlot=%d", viewerID, track.Codec().MimeType, track.Codec().ClockRate, micSlot)
 		if micSlot < 0 || micSlot >= MaxViewerMicSlots {
 			// Still drain incoming RTP packets cleanly if all 4 slots are full.
 			buf := make([]byte, 1500)
