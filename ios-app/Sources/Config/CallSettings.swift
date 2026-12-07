@@ -66,13 +66,13 @@ struct CallSettings {
 
     var serviceEnabled: Bool
     var cameraEnabled: Bool
-    var micEnabled: Bool
-    var audioPlaybackEnabled: Bool
+    var audioEnabled: Bool
     var preset: QualityPreset
 
     private enum Keys {
         static let serviceEnabled = "ipforcall.v2.serviceEnabled"
         static let cameraEnabled = "ipforcall.v2.cameraEnabled"
+        static let audioEnabled = "ipforcall.v2.audioEnabled"
         static let micEnabled = "ipforcall.v2.micEnabled"
         static let audioPlaybackEnabled = "ipforcall.v2.audioPlaybackEnabled"
         static let preset = "ipforcall.v2.preset"
@@ -82,16 +82,16 @@ struct CallSettings {
         let ud = UserDefaults.standard
         let svc = ud.object(forKey: Keys.serviceEnabled) as? Bool ?? false
         let cam = ud.object(forKey: Keys.cameraEnabled) as? Bool ?? false
-        let mic = ud.object(forKey: Keys.micEnabled) as? Bool ?? false
-        let audio = ud.object(forKey: Keys.audioPlaybackEnabled) as? Bool ?? false
+        let legacyMic = ud.object(forKey: Keys.micEnabled) as? Bool ?? false
+        let legacyPlayback = ud.object(forKey: Keys.audioPlaybackEnabled) as? Bool ?? false
+        let audio = ud.object(forKey: Keys.audioEnabled) as? Bool ?? (legacyMic || legacyPlayback)
         let presetRaw = ud.string(forKey: Keys.preset) ?? QualityPreset.p1080_30.rawValue
         let preset = QualityPreset(rawValue: presetRaw) ?? .p1080_30
 
         return CallSettings(
             serviceEnabled: svc,
             cameraEnabled: cam,
-            micEnabled: mic,
-            audioPlaybackEnabled: audio,
+            audioEnabled: audio,
             preset: preset
         )
     }
@@ -100,8 +100,9 @@ struct CallSettings {
         let ud = UserDefaults.standard
         ud.set(serviceEnabled, forKey: Keys.serviceEnabled)
         ud.set(cameraEnabled, forKey: Keys.cameraEnabled)
-        ud.set(micEnabled, forKey: Keys.micEnabled)
-        ud.set(audioPlaybackEnabled, forKey: Keys.audioPlaybackEnabled)
+        ud.set(audioEnabled, forKey: Keys.audioEnabled)
+        ud.set(audioEnabled, forKey: Keys.micEnabled)
+        ud.set(audioEnabled, forKey: Keys.audioPlaybackEnabled)
         ud.set(preset.rawValue, forKey: Keys.preset)
     }
 }

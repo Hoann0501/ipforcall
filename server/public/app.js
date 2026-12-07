@@ -20,8 +20,7 @@
   const standbyDesc = $('standbyDesc');
   const standbyQuickActions = $('standbyQuickActions');
   const quickCamBtn = $('quickCamBtn');
-  const quickMicBtn = $('quickMicBtn');
-  const quickAudioBtn = $('quickAudioBtn');
+  const quickTalkBtn = $('quickTalkBtn');
 
   const connPill = $('connPill');
   const roomBadge = $('roomBadge');
@@ -34,11 +33,11 @@
   const bottomBar = $('bottomBar');
 
   const hostCamBtn = $('hostCamBtn');
-  const hostMicBtn = $('hostMicBtn');
-  const hostAudioBtn = $('hostAudioBtn');
+  const hostTalkBtn = $('hostTalkBtn');
   const presetSelect = $('presetSelect');
 
   const micBtn = $('micBtn');
+  const muteWebAudioBtn = $('muteWebAudioBtn');
   const micSelect = $('micSelect');
   const micGainSlider = $('micGainSlider');
   const micGainVal = $('micGainVal');
@@ -66,10 +65,12 @@
     micGainNode: null,
     micGain: 1.5,
     micMuted: false,
+    webAudioMuted: false,
     hostOnline: false,
     hostState: {
       standby: true,
       cameraEnabled: false,
+      audioEnabled: false,
       micEnabled: false,
       audioPlaybackEnabled: false,
       preset: '1080p30'
@@ -106,12 +107,20 @@
     if (state.micAudioCtx && state.micAudioCtx.state === 'suspended') {
       state.micAudioCtx.resume().catch(() => {});
     }
+    remoteAudio.muted = state.webAudioMuted;
     remoteAudio.volume = parseFloat(volumeSlider.value || '1');
     if (remoteAudio.srcObject) {
       remoteAudio.play()
         .then(() => unlockAudioBtn.classList.add('hidden'))
         .catch(() => {});
     }
+  }
+
+  function isHostAudioEnabled(hs) {
+    if (!hs || typeof hs !== 'object') return false;
+    return typeof hs.audioEnabled === 'boolean'
+      ? hs.audioEnabled
+      : Boolean(hs.micEnabled || hs.audioPlaybackEnabled);
   }
 
   function applyVideoTransform() {
@@ -340,21 +349,16 @@
   function renderHostControls() {
     const hs = state.hostState || {};
     const camOn = Boolean(hs.cameraEnabled);
-    const micOn = Boolean(hs.micEnabled);
-    const audioOn = Boolean(hs.audioPlaybackEnabled);
+    const talkOn = isHostAudioEnabled(hs);
 
     hostCamBtn.textContent = camOn ? 'Cam iP: Bật' : 'Cam iP: Tắt';
     hostCamBtn.classList.toggle('active-toggle', camOn);
 
-    hostMicBtn.textContent = micOn ? 'Mic iP: Bật' : 'Mic iP: Tắt';
-    hostMicBtn.classList.toggle('active-toggle', micOn);
-
-    hostAudioBtn.textContent = audioOn ? 'Loa iP: Bật' : 'Loa iP: Tắt';
-    hostAudioBtn.classList.toggle('active-toggle', audioOn);
+    hostTalkBtn.textContent = talkOn ? 'Đàm thoại iP: Bật' : 'Đàm thoại iP: Tắt';
+    hostTalkBtn.classList.toggle('active-toggle', talkOn);
 
     quickCamBtn.textContent = camOn ? 'Tắt Camera iPhone' : 'Bật Camera iPhone';
-    quickMicBtn.textContent = micOn ? 'Tắt Mic iPhone' : 'Bật Mic iPhone';
-    quickAudioBtn.textContent = audioOn ? 'Tắt Loa iPhone' : 'Bật Loa iPhone';
+    quickTalkBtn.textContent = talkOn ? 'Tắt Đàm thoại iPhone' : 'Bật Đàm thoại iPhone';
 
     if (hs.preset && presetSelect.value !== hs.preset) {
       presetSelect.value = hs.preset;
@@ -374,12 +378,12 @@
     standbySpinner.classList.add('hidden');
     standbyQuickActions.classList.remove('hidden');
 
-    const anyMedia = camOn || micOn || audioOn;
+    const anyMedia = camOn || talkOn;
     if (!anyMedia) {
       closePeerConnection();
       standbyOverlay.classList.remove('hidden');
       standbyTitle.textContent = 'iPhone đang Ngủ đông (Tiết kiệm pin)';
-      standbyDesc.textContent = 'Camera, Mic và Loa iPhone đều đang tắt. Bấm nút bên dưới để điều khiển từ xa (hoạt động cả khi khóa máy).';
+      standbyDesc.textContent = 'Camera và Đàm thoại iPhone đều đang tắt. Bấm nút bên dưới để điều khiển từ xa (hoạt động cả khi khóa máy).';
       setConnStatus('Ngủ đông · Sẵn sàng', 'ok');
       videoStatsEl.textContent = 'Ngủ đông · 0 Mbps';
       return;
@@ -391,7 +395,7 @@
     if (!state.pc && !state.offeringSfu && state.ws && state.ws.readyState === WebSocket.OPEN) {
       connectViewerToSfu();
     }
-    if (micOn && remoteAudio.srcObject && remoteAudio.paused) {
+    if (talkOn && !state.webAudioMuted && remoteAudio.srcObject && remoteAudio.paused) {
       remoteAudio.play()
         .then(() => unlockAudioBtn.classList.add('hidden'))
         .catch(() => {});
@@ -400,11 +404,8 @@
     if (!camOn) {
       remoteVideo.srcObject = null;
       standbyOverlay.classList.remove('hidden');
-      standbyTitle.textContent = 'Camera đang tắt · Đang truyền Âm thanh';
-      const activeParts = [];
-      if (micOn) activeParts.push('Mic iPhone → Web');
-      if (audioOn) activeParts.push('Loa iPhone ← Web');
-      standbyDesc.textContent = activeParts.join(' · ') || 'Đang kết nối âm thanh...';
+      standbyTitle.textContent = 'Camera đang tắt · Đang Đàm thoại';
+      standbyDesc.textContent = 'Đàm thoại 2 chiều đang bật (Mic + Loa iPhone)';
       videoStatsEl.textContent = 'Chỉ âm thanh · 0 FPS';
       if (!state.pc || state.pc.connectionState !== 'connected') {
         setConnStatus('Đang nối âm thanh...', 'warn');
@@ -499,6 +500,7 @@
         remoteVideo.play().catch(() => {});
       } else if (ev.track.kind === 'audio') {
         remoteAudio.srcObject = new MediaStream([ev.track]);
+        remoteAudio.muted = state.webAudioMuted;
         remoteAudio.volume = parseFloat(volumeSlider.value || '1');
         remoteAudio.play()
           .then(() => unlockAudioBtn.classList.add('hidden'))
@@ -524,7 +526,7 @@
 
     pc.onconnectionstatechange = () => {
       const st = pc.connectionState;
-      const anyMedia = state.hostState.cameraEnabled || state.hostState.micEnabled || state.hostState.audioPlaybackEnabled;
+      const anyMedia = state.hostState.cameraEnabled || isHostAudioEnabled(state.hostState);
       if (!anyMedia) return;
 
       if (st === 'connected') {
@@ -539,7 +541,7 @@
           state.disconnectGraceTimer = setTimeout(() => {
             state.disconnectGraceTimer = null;
             if (state.pc && state.pc.connectionState !== 'connected' && state.ws && state.ws.readyState === WebSocket.OPEN) {
-              const stillNeeds = state.hostState.cameraEnabled || state.hostState.micEnabled || state.hostState.audioPlaybackEnabled;
+              const stillNeeds = state.hostState.cameraEnabled || isHostAudioEnabled(state.hostState);
               if (stillNeeds) {
                 setConnStatus('Đang nối lại SFU...', 'err');
                 connectViewerToSfu();
@@ -913,27 +915,28 @@
     }
   }
 
-  function toggleHostMic() {
-    const next = !state.hostState.micEnabled;
-    if (sendRemoteControl({ action: 'set-media', micEnabled: next })) {
-      showToast(next ? 'Đã gửi lệnh bật Mic iPhone' : 'Đã gửi lệnh tắt Mic iPhone');
-    }
-  }
-
-  function toggleHostAudio() {
-    const next = !state.hostState.audioPlaybackEnabled;
-    if (sendRemoteControl({ action: 'set-media', audioPlaybackEnabled: next })) {
-      showToast(next ? 'Đã gửi lệnh bật Loa iPhone' : 'Đã gửi lệnh tắt Loa iPhone');
+  function toggleHostTalk() {
+    const next = !isHostAudioEnabled(state.hostState);
+    if (sendRemoteControl({ action: 'set-media', audioEnabled: next, micEnabled: next, audioPlaybackEnabled: next })) {
+      showToast(next ? 'Đã gửi lệnh bật Đàm thoại iPhone' : 'Đã gửi lệnh tắt Đàm thoại iPhone');
     }
   }
 
   hostCamBtn.addEventListener('click', toggleHostCamera);
   quickCamBtn.addEventListener('click', toggleHostCamera);
-  hostMicBtn.addEventListener('click', toggleHostMic);
-  quickMicBtn.addEventListener('click', toggleHostMic);
-  hostAudioBtn.addEventListener('click', toggleHostAudio);
-  quickAudioBtn.addEventListener('click', toggleHostAudio);
+  hostTalkBtn.addEventListener('click', toggleHostTalk);
+  quickTalkBtn.addEventListener('click', toggleHostTalk);
   unlockAudioBtn.addEventListener('click', unlockMobileAudio);
+
+  muteWebAudioBtn.addEventListener('click', () => {
+    state.webAudioMuted = !state.webAudioMuted;
+    remoteAudio.muted = state.webAudioMuted;
+    if (!state.webAudioMuted) {
+      unlockMobileAudio();
+    }
+    muteWebAudioBtn.textContent = state.webAudioMuted ? 'Âm Web: Tắt' : 'Âm Web: Bật';
+    muteWebAudioBtn.className = 'btn-circle ' + (state.webAudioMuted ? 'muted' : 'active');
+  });
 
   presetSelect.addEventListener('change', () => {
     if (sendRemoteControl({ action: 'set-preset', value: presetSelect.value })) {

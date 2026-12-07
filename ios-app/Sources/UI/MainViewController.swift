@@ -21,8 +21,7 @@ final class MainViewController: UIViewController {
     private let previewOffLabel = UILabel()
 
     private let camSwitch = UISwitch()
-    private let micSwitch = UISwitch()
-    private let audioSwitch = UISwitch()
+    private let talkSwitch = UISwitch()
 
     private let presetSegment = UISegmentedControl(items: ["1080p 30", "1080p 20", "720p 20"])
     private let routePicker = AVRoutePickerView()
@@ -165,19 +164,15 @@ final class MainViewController: UIViewController {
         // 4. Independent Hardware Switches Card
         let switchesCard = makeCard()
         camSwitch.onTintColor = UIColor(red: 37/255, green: 99/255, blue: 235/255, alpha: 1)
-        micSwitch.onTintColor = UIColor(red: 22/255, green: 163/255, blue: 74/255, alpha: 1)
-        audioSwitch.onTintColor = UIColor(red: 22/255, green: 163/255, blue: 74/255, alpha: 1)
+        talkSwitch.onTintColor = UIColor(red: 22/255, green: 163/255, blue: 74/255, alpha: 1)
 
         camSwitch.addTarget(self, action: #selector(mediaSwitchChanged), for: .valueChanged)
-        micSwitch.addTarget(self, action: #selector(mediaSwitchChanged), for: .valueChanged)
-        audioSwitch.addTarget(self, action: #selector(mediaSwitchChanged), for: .valueChanged)
+        talkSwitch.addTarget(self, action: #selector(mediaSwitchChanged), for: .valueChanged)
 
         let swStack = UIStackView(arrangedSubviews: [
             makeSwitchRow(title: "Camera", subtitle: "Truyền video HD lên Web (tốn pin nhất)", sw: camSwitch),
             makeDivider(),
-            makeSwitchRow(title: "Micro (iPhone → Web)", subtitle: "Thu âm thanh từ iPhone gửi lên Web", sw: micSwitch),
-            makeDivider(),
-            makeSwitchRow(title: "Truyền âm thanh (Web → iPhone)", subtitle: "Nghe tiếng từ Web qua loa / tai nghe", sw: audioSwitch)
+            makeSwitchRow(title: "Đàm thoại (Mic + Loa)", subtitle: "Bật/tắt chung Micro và Loa / Tai nghe 2 chiều", sw: talkSwitch)
         ])
         swStack.axis = .vertical
         swStack.spacing = 10
@@ -327,8 +322,7 @@ final class MainViewController: UIViewController {
 
     private func syncControlsFromSettings() {
         camSwitch.isOn = settings.cameraEnabled
-        micSwitch.isOn = settings.micEnabled
-        audioSwitch.isOn = settings.audioPlaybackEnabled
+        talkSwitch.isOn = settings.audioEnabled
         switch settings.preset {
         case .p1080_30: presetSegment.selectedSegmentIndex = 0
         case .p1080_20: presetSegment.selectedSegmentIndex = 1
@@ -495,8 +489,7 @@ final class MainViewController: UIViewController {
 
     @objc private func mediaSwitchChanged() {
         settings.cameraEnabled = camSwitch.isOn
-        settings.micEnabled = micSwitch.isOn
-        settings.audioPlaybackEnabled = audioSwitch.isOn
+        settings.audioEnabled = talkSwitch.isOn
         settings.save()
         rtcManager.updateSettings(settings)
         updatePreviewState()

@@ -17,7 +17,7 @@
         <span class="key-gate-badge">WEBRTC</span>
       </div>
       <h1>Kết nối tới iPhone 6s</h1>
-      <p class="subtitle">Nhập Tên phòng và Mật khẩu phòng do Admin cấp để theo dõi &amp; bật/tắt Camera, Mic, Âm thanh từ xa.</p>
+      <p class="subtitle">Nhập Tên phòng và Mật khẩu phòng do Admin cấp để theo dõi &amp; bật/tắt Camera, Đàm thoại từ xa.</p>
 
       <form id="joinForm" autocomplete="off">
         <label class="field">
@@ -63,8 +63,7 @@
         <div id="standbyDesc" class="standby-desc">Đang kiểm tra trạng thái thiết bị iOS</div>
         <div id="standbyQuickActions" class="standby-actions hidden">
           <button id="quickCamBtn" type="button" class="ctrl-btn ctrl-accent">Bật Camera iPhone</button>
-          <button id="quickMicBtn" type="button" class="ctrl-btn">Bật Mic iPhone</button>
-          <button id="quickAudioBtn" type="button" class="ctrl-btn">Bật Loa iPhone</button>
+          <button id="quickTalkBtn" type="button" class="ctrl-btn">Bật Đàm thoại iPhone</button>
         </div>
       </div>
     </div>
@@ -95,8 +94,7 @@
         </div>
         <div class="bar-group">
           <button id="hostCamBtn" type="button" class="ctrl-btn" title="Bật/Tắt Camera trước trên iPhone">Cam iP: Tắt</button>
-          <button id="hostMicBtn" type="button" class="ctrl-btn" title="Bật/Tắt Micro trên iPhone">Mic iP: Tắt</button>
-          <button id="hostAudioBtn" type="button" class="ctrl-btn" title="Bật/Tắt truyền âm thanh Web -> iPhone">Loa iP: Tắt</button>
+          <button id="hostTalkBtn" type="button" class="ctrl-btn" title="Bật/Tắt Đàm thoại 2 chiều (Mic + Loa) trên iPhone">Đàm thoại iP: Tắt</button>
           <select id="presetSelect" class="ctrl-select" title="Chất lượng video từ iPhone">
             <option value="1080p30">1080p · 30fps</option>
             <option value="1080p20">1080p · 20fps</option>
@@ -116,6 +114,7 @@
         </div>
         <div class="bar-group">
           <button id="micBtn" type="button" class="btn-circle active" title="Bật / Tắt Mic bên Web">Mic Web: Bật</button>
+          <button id="muteWebAudioBtn" type="button" class="btn-circle active" title="Tắt/Bật âm thanh nghe trên riêng trình duyệt này (không ảnh hưởng iPhone hay người xem khác)">Âm Web: Bật</button>
           <select id="micSelect" class="ctrl-select" title="Chọn Microphone bên Web"></select>
           <label class="mini-label">Gain <span id="micGainVal">150%</span></label>
           <input id="micGainSlider" type="range" min="1.0" max="3.0" step="0.1" value="1.5" class="slider" />
@@ -135,6 +134,6 @@
     </footer>
   </div>
 
-  <script src="/app.js?v=6"></script>
+  <script src="/app.js?v=7"></script>
 </body>
 </html>
