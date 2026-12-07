@@ -646,6 +646,7 @@ extension MainViewController: SignalingClientDelegate {
     func signalingDidDisconnect(_ client: SignalingClient, error: Error?) {
         guard isServiceOn else { return }
         hasJoinedSignaling = false
+        rtcManager.handleSignalingDisconnect()
         refreshStatusUI(statusText: "Mất mạng, đang tự nối lại...")
     }
 

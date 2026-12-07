@@ -100,6 +100,7 @@ func main() {
 			"activeMicSlots": st.ActiveMicSlots,
 			"videoPackets":   st.VideoPackets,
 			"audioPackets":   st.AudioPackets,
+			"slotPackets":    st.SlotPackets,
 			"listenPort":     st.ListenPort,
 		})
 	})

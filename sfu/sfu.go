@@ -25,12 +25,13 @@ type SFUConfig struct {
 }
 
 type SFUStats struct {
-	HostConnected   bool   `json:"hostConnected"`
-	ViewersCount    int    `json:"viewersCount"`
-	ActiveMicSlots  int    `json:"activeMicSlots"`
-	VideoPackets    uint64 `json:"videoPackets"`
-	AudioPackets    uint64 `json:"audioPackets"`
-	ListenPort      int    `json:"listenPort"`
+	HostConnected  bool                        `json:"hostConnected"`
+	ViewersCount   int                         `json:"viewersCount"`
+	ActiveMicSlots int                         `json:"activeMicSlots"`
+	VideoPackets   uint64                      `json:"videoPackets"`
+	AudioPackets   uint64                      `json:"audioPackets"`
+	SlotPackets    [MaxViewerMicSlots]uint64   `json:"slotPackets"`
+	ListenPort     int                         `json:"listenPort"`
 }
 
 type viewerPeer struct {
@@ -67,6 +68,7 @@ type SFUServer struct {
 
 	videoPackets atomic.Uint64
 	audioPackets atomic.Uint64
+	slotPackets  [MaxViewerMicSlots]atomic.Uint64
 }
 
 func registerSFUCodecs(me *webrtc.MediaEngine) error {
@@ -269,12 +271,18 @@ func (s *SFUServer) Stats() SFUStats {
 	}
 	s.viewersMu.Unlock()
 
+	var sp [MaxViewerMicSlots]uint64
+	for i := 0; i < MaxViewerMicSlots; i++ {
+		sp[i] = s.slotPackets[i].Load()
+	}
+
 	return SFUStats{
 		HostConnected:  hostConnected,
 		ViewersCount:   viewersCount,
 		ActiveMicSlots: activeMicSlots,
 		VideoPackets:   s.videoPackets.Load(),
 		AudioPackets:   s.audioPackets.Load(),
+		SlotPackets:    sp,
 		ListenPort:     s.listenPort,
 	}
 }
@@ -513,6 +521,7 @@ func (s *SFUServer) HandleViewerOffer(viewerID, offerSDP string) (string, int, e
 				return
 			}
 			norm.Normalize(rtpPkt)
+			s.slotPackets[micSlot].Add(1)
 			if writeErr := slotTrack.WriteRTP(rtpPkt); writeErr != nil && !errors.Is(writeErr, io.ErrClosedPipe) {
 				return
 			}

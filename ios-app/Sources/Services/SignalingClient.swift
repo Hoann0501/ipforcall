@@ -240,8 +240,8 @@ final class SignalingClient: NSObject {
 
         let config = URLSessionConfiguration.default
         config.waitsForConnectivity = false
-        config.timeoutIntervalForRequest = 12
-        config.timeoutIntervalForResource = 30
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 604800
         config.networkServiceType = .responsiveData
 
         let session = URLSession(configuration: config, delegate: self, delegateQueue: .main)

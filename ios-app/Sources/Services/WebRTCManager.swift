@@ -48,6 +48,7 @@ final class WebRTCManager: NSObject {
     private var iceServers: [RTCIceServer] = []
     private var activeViewerIds: Set<String> = []
     private var sfuSession: PeerSession?
+    private var sfuHasAudioActive = false
     private weak var previewRenderer: RTCVideoRenderer?
     private var telemetryTimer: DispatchSourceTimer?
     private var audioDeactivateWorkItem: DispatchWorkItem?
@@ -285,10 +286,17 @@ final class WebRTCManager: NSObject {
     }
 
     func handleAnswer(sdp: String, from viewerId: String) {
-        guard let session = sfuSession else { return }
+        guard let session = sfuSession else {
+            NSLog("[IPForCallRTC] handleAnswer ignored: no sfuSession")
+            return
+        }
         let remoteDesc = RTCSessionDescription(type: .answer, sdp: sdp)
         session.pc.setRemoteDescription(remoteDesc) { [weak self] err in
-            guard err == nil else { return }
+            if let err = err {
+                NSLog("[IPForCallRTC] setRemoteDescription error: %@", err.localizedDescription)
+                return
+            }
+            NSLog("[IPForCallRTC] setRemoteDescription OK receivers=%lu senders=%lu", UInt(session.pc.receivers.count), UInt(session.pc.senders.count))
             session.hasRemoteDescription = true
             let pending = session.pendingCandidates
             session.pendingCandidates.removeAll()
@@ -300,6 +308,11 @@ final class WebRTCManager: NSObject {
                 self?.updateRemoteAudioPlayback()
             }
         }
+    }
+
+    func handleSignalingDisconnect() {
+        guard isServiceRunning else { return }
+        closeSfuSession(notifyServer: false)
     }
 
     func handleRemoteIceCandidate(_ candidate: RTCIceCandidate, from viewerId: String) {
@@ -352,7 +365,7 @@ final class WebRTCManager: NSObject {
         localAudioTrack.isEnabled = settings.micEnabled
         updateRemoteAudioPlayback()
 
-        if sfuSession == nil {
+        if sfuSession == nil || (needsAudio && !sfuHasAudioActive) {
             createAndOfferSfuPeer()
         }
         updateAllSenderParameters()
@@ -380,7 +393,10 @@ final class WebRTCManager: NSObject {
         rtcSession.lockForConfiguration()
         do {
             try rtcSession.setConfiguration(rtcConfig, active: true)
-        } catch {}
+            rtcSession.isAudioEnabled = true
+        } catch {
+            NSLog("[IPForCallRTC] activateAudioSession error: %@", error.localizedDescription)
+        }
         rtcSession.unlockForConfiguration()
     }
 
@@ -396,6 +412,7 @@ final class WebRTCManager: NSObject {
     }
 
     private func closeSfuSession(notifyServer: Bool) {
+        sfuHasAudioActive = false
         if let existing = sfuSession {
             sfuSession = nil
             existing.iceRecoveryTimer?.cancel()
@@ -408,6 +425,12 @@ final class WebRTCManager: NSObject {
 
     private func createAndOfferSfuPeer() {
         closeSfuSession(notifyServer: false)
+
+        let needsAudio = settings.micEnabled || settings.audioPlaybackEnabled
+        if needsAudio {
+            activateAudioSessionForCall()
+        }
+        sfuHasAudioActive = needsAudio
 
         let config = RTCConfiguration()
         config.iceServers = iceServers
@@ -443,11 +466,19 @@ final class WebRTCManager: NSObject {
 
         let offerConstraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
         pc.offer(for: offerConstraints) { [weak self] sdp, error in
-            guard let self = self, let sdp = sdp, error == nil else { return }
+            if let error = error {
+                NSLog("[IPForCallRTC] pc.offer error: %@", error.localizedDescription)
+                return
+            }
+            guard let self = self, let sdp = sdp else { return }
             let tunedSdp = self.tuneAudioOpusInSDP(self.preferH264InSDP(sdp.sdp))
             let preferredSdp = RTCSessionDescription(type: .offer, sdp: tunedSdp)
             pc.setLocalDescription(preferredSdp) { err in
-                guard err == nil else { return }
+                if let err = err {
+                    NSLog("[IPForCallRTC] setLocalDescription error: %@", err.localizedDescription)
+                    return
+                }
+                NSLog("[IPForCallRTC] sending SFU offer mic=%d audioRx=%d cam=%d", self.settings.micEnabled ? 1 : 0, self.settings.audioPlaybackEnabled ? 1 : 0, self.settings.cameraEnabled ? 1 : 0)
                 self.signaling.sendOffer(sdp: preferredSdp.sdp, to: Self.sfuPeerId)
             }
         }
@@ -658,10 +689,12 @@ extension WebRTCManager: RTCPeerConnectionDelegate {
                   session.pc === peerConnection else { return }
             switch newState {
             case .connected, .completed:
+                NSLog("[IPForCallRTC] SFU ICE connected (state=%ld)", Int(newState.rawValue))
                 session.iceRecoveryTimer?.cancel()
                 session.iceRecoveryTimer = nil
                 self.delegate?.webrtcManager(self, didUpdateStatus: "Đang truyền SFU HD")
             case .disconnected:
+                NSLog("[IPForCallRTC] SFU ICE disconnected")
                 self.delegate?.webrtcManager(self, didUpdateStatus: "Mạng dao động, đang giữ kết nối SFU...")
                 if session.iceRecoveryTimer == nil {
                     let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.main)

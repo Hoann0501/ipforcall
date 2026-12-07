@@ -139,6 +139,12 @@ function createAppServer(options = {}) {
 
       if (req.method === 'GET' && pathname === '/healthz') {
         const stats = signaling.getStats();
+        let sfuStats = null;
+        if (sfuClient && sfuClient.enabled) {
+          try {
+            sfuStats = await sfuClient.getHealth();
+          } catch (e) {}
+        }
         return sendJson(res, 200, {
           ok: true,
           service: 'ipforcall',
@@ -146,7 +152,15 @@ function createAppServer(options = {}) {
           sfuMode: Boolean(sfuClient && sfuClient.enabled),
           hostOnline: stats.hostOnline,
           viewersCount: stats.viewersCount,
-          hostStandby: stats.hostStandby
+          hostStandby: stats.hostStandby,
+          sfu: sfuStats ? {
+            hostConnected: Boolean(sfuStats.hostConnected),
+            viewersCount: sfuStats.viewersCount || 0,
+            activeMicSlots: sfuStats.activeMicSlots || 0,
+            videoPackets: sfuStats.videoPackets || 0,
+            audioPackets: sfuStats.audioPackets || 0,
+            slotPackets: sfuStats.slotPackets || [0, 0, 0, 0]
+          } : null
         });
       }
 
