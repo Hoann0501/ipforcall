@@ -3,7 +3,6 @@ package main
 import (
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"strings"
@@ -214,7 +213,7 @@ func NewSFUServer(cfg SFUConfig) (*SFUServer, error) {
 		tr, err := webrtc.NewTrackLocalStaticRTP(
 			opusCap,
 			fmt.Sprintf("viewer-mic-%d", i),
-			"ipfc-viewers",
+			fmt.Sprintf("ipfc-viewer-%d", i),
 		)
 		if err != nil {
 			_ = s.Close()
@@ -340,9 +339,7 @@ func (s *SFUServer) HandleHostOffer(offerSDP string) (string, error) {
 				}
 				s.videoNorm.Normalize(rtpPkt)
 				s.videoPackets.Add(1)
-				if writeErr := s.hostVideoTrack.WriteRTP(rtpPkt); writeErr != nil && !errors.Is(writeErr, io.ErrClosedPipe) {
-					return
-				}
+				_ = s.hostVideoTrack.WriteRTP(rtpPkt)
 			}
 		case webrtc.RTPCodecTypeAudio:
 			for {
@@ -352,9 +349,7 @@ func (s *SFUServer) HandleHostOffer(offerSDP string) (string, error) {
 				}
 				s.audioNorm.Normalize(rtpPkt)
 				s.audioPackets.Add(1)
-				if writeErr := s.hostAudioTrack.WriteRTP(rtpPkt); writeErr != nil && !errors.Is(writeErr, io.ErrClosedPipe) {
-					return
-				}
+				_ = s.hostAudioTrack.WriteRTP(rtpPkt)
 			}
 		}
 	})
@@ -522,9 +517,7 @@ func (s *SFUServer) HandleViewerOffer(viewerID, offerSDP string) (string, int, e
 			}
 			norm.Normalize(rtpPkt)
 			s.slotPackets[micSlot].Add(1)
-			if writeErr := slotTrack.WriteRTP(rtpPkt); writeErr != nil && !errors.Is(writeErr, io.ErrClosedPipe) {
-				return
-			}
+			_ = slotTrack.WriteRTP(rtpPkt)
 		}
 	})
 

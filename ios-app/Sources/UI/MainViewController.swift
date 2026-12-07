@@ -540,6 +540,7 @@ final class MainViewController: UIViewController {
         publishCallStateTimestamp(true)
         postCallDarwin("com.ipforcall.call.active")
         signaling.verifyHealthOrReconnect()
+        rtcManager.handleAppBecameActive()
         rtcManager.setAppBackgroundState(false)
         updatePreviewState()
     }

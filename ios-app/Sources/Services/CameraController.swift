@@ -20,6 +20,7 @@ final class CameraController: NSObject {
 
     init(videoSource: RTCVideoSource, preset: QualityPreset) {
         self.capturer = RTCCameraVideoCapturer(delegate: videoSource)
+        self.capturer.captureSession.automaticallyConfiguresApplicationAudioSession = false
         self.currentPreset = preset
         self.effectiveFps = preset.fps
         super.init()

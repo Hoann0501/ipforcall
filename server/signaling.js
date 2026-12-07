@@ -237,8 +237,22 @@ function createWsPeer(socket) {
 function createSignalingState({ configStore, sfuClient = null }) {
   const peers = new Set();
   const viewers = new Map();
+  const sfuOpQueues = new Map();
   let host = null;
   let lastHostState = null;
+
+  function enqueueSfuOp(key, fn) {
+    const prev = sfuOpQueues.get(key) || Promise.resolve();
+    const next = prev.catch(() => {}).then(fn);
+    sfuOpQueues.set(key, next);
+    const cleanup = () => {
+      if (sfuOpQueues.get(key) === next) {
+        sfuOpQueues.delete(key);
+      }
+    };
+    next.then(cleanup, cleanup);
+    return next;
+  }
 
   function detachPeer(peer) {
     peers.delete(peer);
@@ -248,7 +262,7 @@ function createSignalingState({ configStore, sfuClient = null }) {
       host = null;
       lastHostState = null;
       if (sfuClient && sfuClient.enabled) {
-        sfuClient.hostClose().catch(() => {});
+        enqueueSfuOp('host', () => sfuClient.hostClose()).catch(() => {});
       }
       for (const viewer of viewers.values()) {
         viewer.sendJson({ type: 'host-offline' });
@@ -256,7 +270,8 @@ function createSignalingState({ configStore, sfuClient = null }) {
     } else if (peer.role === 'viewer' && viewers.has(peer.id)) {
       viewers.delete(peer.id);
       if (sfuClient && sfuClient.enabled) {
-        sfuClient.viewerClose(peer.id).catch(() => {});
+        const vId = peer.id;
+        enqueueSfuOp('viewer:' + vId, () => sfuClient.viewerClose(vId)).catch(() => {});
       }
       if (host) {
         host.sendJson({ type: 'viewer-left', viewerId: peer.id });
@@ -406,14 +421,15 @@ function createSignalingState({ configStore, sfuClient = null }) {
 
     if (type === 'host-close-media' && peer.role === 'host') {
       if (sfuClient && sfuClient.enabled) {
-        sfuClient.hostClose().catch(() => {});
+        enqueueSfuOp('host', () => sfuClient.hostClose()).catch(() => {});
       }
       return;
     }
 
     if (type === 'viewer-close-media' && peer.role === 'viewer') {
       if (sfuClient && sfuClient.enabled) {
-        sfuClient.viewerClose(peer.id).catch(() => {});
+        const vId = peer.id;
+        enqueueSfuOp('viewer:' + vId, () => sfuClient.viewerClose(vId)).catch(() => {});
       }
       return;
     }
@@ -421,7 +437,7 @@ function createSignalingState({ configStore, sfuClient = null }) {
     if (type === 'offer' && peer.role === 'host') {
       const targetId = String(msg.targetId || '');
       if (targetId === 'sfu' && sfuClient && sfuClient.enabled) {
-        sfuClient.hostOffer(msg.sdp)
+        enqueueSfuOp('host', () => sfuClient.hostOffer(msg.sdp))
           .then((res) => {
             if (!peer.closed && peer.joined && peer.role === 'host') {
               peer.sendJson({ type: 'answer', fromId: 'sfu', sdp: res.sdp });
@@ -446,7 +462,8 @@ function createSignalingState({ configStore, sfuClient = null }) {
         peer.sendJson({ type: 'error', code: 'SFU_DISABLED', error: 'SFU chưa được bật trên máy chủ.' });
         return;
       }
-      sfuClient.viewerOffer(peer.id, msg.sdp)
+      const vId = peer.id;
+      enqueueSfuOp('viewer:' + vId, () => sfuClient.viewerOffer(vId, msg.sdp))
         .then((res) => {
           if (!peer.closed && peer.joined && peer.role === 'viewer') {
             peer.sendJson({
@@ -501,7 +518,8 @@ function createSignalingState({ configStore, sfuClient = null }) {
       viewer.joined = false;
       viewer.role = null;
       if (sfuClient && sfuClient.enabled) {
-        sfuClient.viewerClose(viewer.id).catch(() => {});
+        const vId = viewer.id;
+        enqueueSfuOp('viewer:' + vId, () => sfuClient.viewerClose(vId)).catch(() => {});
       }
       viewer.sendJson({
         type: 'error',

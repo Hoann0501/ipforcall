@@ -418,6 +418,201 @@ func TestSFUMungedRealWorldSDP(t *testing.T) {
 	}
 }
 
+func TestSFUExtensionStripAndToggleReconnect(t *testing.T) {
+	norm := NewRTPNormalizer(960)
+	pkt1 := &rtp.Packet{
+		Header: rtp.Header{
+			Version:        2,
+			PayloadType:    111,
+			SequenceNumber: 500,
+			Timestamp:      9600,
+			SSRC:           0x11112222,
+		},
+		Payload: []byte{0xf8, 0xff, 0xfe},
+	}
+	_ = pkt1.SetExtension(1, []byte("0"))
+	norm.Normalize(pkt1)
+	if pkt1.Extension || pkt1.ExtensionProfile != 0 || pkt1.Extensions != nil {
+		t.Fatalf("expected Normalize to strip RTP header extensions")
+	}
+	if pkt1.SequenceNumber != 0 || pkt1.Timestamp != 9600 {
+		t.Fatalf("unexpected initial normalized seq/ts: seq=%d ts=%d", pkt1.SequenceNumber, pkt1.Timestamp)
+	}
+
+	pkt2 := &rtp.Packet{
+		Header: rtp.Header{
+			Version:        2,
+			PayloadType:    111,
+			SequenceNumber: 10,
+			Timestamp:      48000,
+			SSRC:           0x33334444,
+		},
+		Payload: []byte{0xf8, 0xff, 0xfe},
+	}
+	_ = pkt2.SetExtension(3, []byte("1"))
+	norm.Normalize(pkt2)
+	if pkt2.Extension || pkt2.Extensions != nil {
+		t.Fatalf("expected Normalize to strip RTP header extensions on SSRC switch")
+	}
+	if pkt2.SequenceNumber != 1 || pkt2.Timestamp != 9600+960 {
+		t.Fatalf("expected continuous seq=1 ts=10560 on SSRC switch, got seq=%d ts=%d", pkt2.SequenceNumber, pkt2.Timestamp)
+	}
+
+	sfu, err := NewSFUServer(SFUConfig{Port: 0})
+	if err != nil {
+		t.Fatalf("NewSFUServer: %v", err)
+	}
+	defer sfu.Close()
+
+	connectHost := func() (*webrtc.PeerConnection, *webrtc.TrackLocalStaticRTP, *webrtc.TrackLocalStaticRTP, *atomic.Uint64) {
+		pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+		if err != nil {
+			t.Fatalf("host pc: %v", err)
+		}
+		vTrack, _ := webrtc.NewTrackLocalStaticRTP(
+			webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"},
+			"host-cam", "stream0",
+		)
+		aTrack, _ := webrtc.NewTrackLocalStaticRTP(
+			webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: 48000, Channels: 2},
+			"host-mic", "stream0",
+		)
+		_, _ = pc.AddTransceiverFromTrack(vTrack, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionSendonly})
+		_, _ = pc.AddTransceiverFromTrack(aTrack, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionSendrecv})
+		for i := 1; i < MaxViewerMicSlots; i++ {
+			_, _ = pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly})
+		}
+		var hostRxAudio atomic.Uint64
+		pc.OnTrack(func(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
+			if track.Kind() == webrtc.RTPCodecTypeAudio {
+				for {
+					if _, _, err := track.ReadRTP(); err != nil {
+						return
+					}
+					hostRxAudio.Add(1)
+				}
+			}
+		})
+		off, _ := pc.CreateOffer(nil)
+		g := webrtc.GatheringCompletePromise(pc)
+		_ = pc.SetLocalDescription(off)
+		<-g
+		ansSDP, err := sfu.HandleHostOffer(pc.LocalDescription().SDP)
+		if err != nil {
+			t.Fatalf("HandleHostOffer: %v", err)
+		}
+		if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: ansSDP}); err != nil {
+			t.Fatalf("host SetRemoteDescription: %v", err)
+		}
+		waitConnected(t, pc, "host")
+		return pc, vTrack, aTrack, &hostRxAudio
+	}
+
+	connectViewer := func(id string) (*webrtc.PeerConnection, *webrtc.TrackLocalStaticRTP, *atomic.Uint64, *atomic.Uint64) {
+		pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+		if err != nil {
+			t.Fatalf("%s pc: %v", id, err)
+		}
+		_, _ = pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly})
+		mic, _ := webrtc.NewTrackLocalStaticRTP(
+			webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: 48000, Channels: 2},
+			id+"-mic", id+"-stream",
+		)
+		_, _ = pc.AddTransceiverFromTrack(mic, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionSendrecv})
+		var vidCnt, audCnt atomic.Uint64
+		pc.OnTrack(func(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
+			for {
+				if _, _, err := track.ReadRTP(); err != nil {
+					return
+				}
+				if track.Kind() == webrtc.RTPCodecTypeVideo {
+					vidCnt.Add(1)
+				} else if track.Kind() == webrtc.RTPCodecTypeAudio {
+					audCnt.Add(1)
+				}
+			}
+		})
+		off, _ := pc.CreateOffer(nil)
+		g := webrtc.GatheringCompletePromise(pc)
+		_ = pc.SetLocalDescription(off)
+		<-g
+		ansSDP, _, err := sfu.HandleViewerOffer(id, pc.LocalDescription().SDP)
+		if err != nil {
+			t.Fatalf("HandleViewerOffer(%s): %v", id, err)
+		}
+		if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: ansSDP}); err != nil {
+			t.Fatalf("%s SetRemoteDescription: %v", id, err)
+		}
+		waitConnected(t, pc, id)
+		return pc, mic, &vidCnt, &audCnt
+	}
+
+	host1, h1Vid, h1Aud, _ := connectHost()
+	v1PC, _, _, _ := connectViewer("v1")
+	v2PC, v2Mic, v2Vid, v2Aud := connectViewer("v2")
+	defer v2PC.Close()
+
+	// Close viewer 1 mid-stream and ensure viewer 2 still receives audio + video.
+	sfu.CloseViewer("v1")
+	_ = v1PC.Close()
+
+	for i := uint16(0); i < 12; i++ {
+		_ = h1Vid.WriteRTP(&rtp.Packet{
+			Header: rtp.Header{Version: 2, PayloadType: 106, SequenceNumber: 10 + i, Timestamp: uint32(i) * 3000, SSRC: 0x1001},
+			Payload: []byte{0x65, 0x88, 0x84, 0x21},
+		})
+		_ = h1Aud.WriteRTP(&rtp.Packet{
+			Header: rtp.Header{Version: 2, PayloadType: 111, SequenceNumber: 20 + i, Timestamp: uint32(i) * 960, SSRC: 0x1002},
+			Payload: []byte{0xf8, 0xff, 0xfe},
+		})
+		time.Sleep(15 * time.Millisecond)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && (v2Vid.Load() == 0 || v2Aud.Load() == 0) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if v2Vid.Load() == 0 || v2Aud.Load() == 0 {
+		t.Fatalf("v2 failed after v1 closed: vid=%d aud=%d", v2Vid.Load(), v2Aud.Load())
+	}
+
+	// Simulate Standby -> resume by closing Host1 and connecting Host2.
+	sfu.CloseHost()
+	_ = host1.Close()
+
+	host2, h2Vid, h2Aud, host2Rx := connectHost()
+	defer host2.Close()
+
+	prevV2Vid := v2Vid.Load()
+	prevV2Aud := v2Aud.Load()
+	for i := uint16(0); i < 12; i++ {
+		_ = h2Vid.WriteRTP(&rtp.Packet{
+			Header: rtp.Header{Version: 2, PayloadType: 106, SequenceNumber: 100 + i, Timestamp: uint32(i) * 3000, SSRC: 0x2001},
+			Payload: []byte{0x65, 0x88, 0x84, 0x21},
+		})
+		_ = h2Aud.WriteRTP(&rtp.Packet{
+			Header: rtp.Header{Version: 2, PayloadType: 111, SequenceNumber: 200 + i, Timestamp: uint32(i) * 960, SSRC: 0x2002},
+			Payload: []byte{0xf8, 0xff, 0xfe},
+		})
+		_ = v2Mic.WriteRTP(&rtp.Packet{
+			Header: rtp.Header{Version: 2, PayloadType: 111, SequenceNumber: 300 + i, Timestamp: uint32(i) * 960, SSRC: 0x2003},
+			Payload: []byte{0xf8, 0xff, 0xfe},
+		})
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if v2Vid.Load() > prevV2Vid && v2Aud.Load() > prevV2Aud && host2Rx.Load() > 0 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if v2Vid.Load() <= prevV2Vid || v2Aud.Load() <= prevV2Aud || host2Rx.Load() == 0 {
+		t.Fatalf("expected resumed host->viewer audio/video and viewer->host audio, got v2Vid=%d->%d v2Aud=%d->%d host2Rx=%d",
+			prevV2Vid, v2Vid.Load(), prevV2Aud, v2Aud.Load(), host2Rx.Load())
+	}
+}
+
 func waitConnected(t *testing.T, pc *webrtc.PeerConnection, label string) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)

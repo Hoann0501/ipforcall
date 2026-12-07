@@ -391,6 +391,11 @@
     if (!state.pc && !state.offeringSfu && state.ws && state.ws.readyState === WebSocket.OPEN) {
       connectViewerToSfu();
     }
+    if (micOn && remoteAudio.srcObject && remoteAudio.paused) {
+      remoteAudio.play()
+        .then(() => unlockAudioBtn.classList.add('hidden'))
+        .catch(() => {});
+    }
 
     if (!camOn) {
       remoteVideo.srcObject = null;

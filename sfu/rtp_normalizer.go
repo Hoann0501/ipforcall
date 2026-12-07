@@ -57,6 +57,11 @@ func (n *RTPNormalizer) Normalize(pkt *rtp.Packet) {
 
 	pkt.SequenceNumber = outSeq
 	pkt.Timestamp = outTS
+	// Strip incoming peer-specific RTP header extensions (e.g. sdes:mid)
+	// before forwarding so Pion re-adds only extensions negotiated for each target.
+	pkt.Extension = false
+	pkt.ExtensionProfile = 0
+	pkt.Extensions = nil
 	n.lastOutSeq = outSeq
 	n.lastOutTS = outTS
 }
