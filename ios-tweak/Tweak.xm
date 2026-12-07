@@ -53,10 +53,6 @@ typedef id (^IPFSceneTransitionBlock)(id);
 + (instancetype)grantWithBand:(unsigned int)band;
 @end
 
-@interface RBSResistTerminationGrant : NSObject
-+ (instancetype)grantWithResistance:(NSInteger)resistance;
-@end
-
 @interface RBSPreventIdleSleepGrant : NSObject
 + (instancetype)grant;
 @end
@@ -375,21 +371,25 @@ static BOOL tryAcquireRbsStandbyAssertion(pid_t pid) {
     }
 
     id target = nil;
-    if (pid > 0) {
-        if ([rbsTargetCls respondsToSelector:@selector(targetWithPid:)]) {
-            target = [rbsTargetCls targetWithPid:pid];
-        } else if (rbsProcIdCls && [rbsProcIdCls respondsToSelector:@selector(identifierWithPid:)] && [rbsTargetCls respondsToSelector:@selector(targetWithProcessIdentifier:)]) {
-            id procId = [rbsProcIdCls identifierWithPid:pid];
-            if (procId) {
-                target = [rbsTargetCls targetWithProcessIdentifier:procId];
+    @try {
+        if (pid > 0) {
+            if ([rbsTargetCls respondsToSelector:@selector(targetWithPid:)]) {
+                target = [rbsTargetCls targetWithPid:pid];
+            } else if (rbsProcIdCls && [rbsProcIdCls respondsToSelector:@selector(identifierWithPid:)] && [rbsTargetCls respondsToSelector:@selector(targetWithProcessIdentifier:)]) {
+                id procId = [rbsProcIdCls identifierWithPid:pid];
+                if (procId) {
+                    target = [rbsTargetCls targetWithProcessIdentifier:procId];
+                }
             }
         }
-    }
-    if (!target && rbsProcIdentityCls && [rbsProcIdentityCls respondsToSelector:@selector(identityForEmbeddedApplicationIdentifier:)] && [rbsTargetCls respondsToSelector:@selector(targetWithProcessIdentity:)]) {
-        id identity = [rbsProcIdentityCls identityForEmbeddedApplicationIdentifier:@"com.ipforcall.app"];
-        if (identity) {
-            target = [rbsTargetCls targetWithProcessIdentity:identity];
+        if (!target && rbsProcIdentityCls && [rbsProcIdentityCls respondsToSelector:@selector(identityForEmbeddedApplicationIdentifier:)] && [rbsTargetCls respondsToSelector:@selector(targetWithProcessIdentity:)]) {
+            id identity = [rbsProcIdentityCls identityForEmbeddedApplicationIdentifier:@"com.ipforcall.app"];
+            if (identity) {
+                target = [rbsTargetCls targetWithProcessIdentity:identity];
+            }
         }
+    } @catch (NSException *e) {
+        NSLog(@"[IPForCallTweak] RBSTarget exception: %@", e);
     }
     if (!target) {
         NSLog(@"[IPForCallTweak] Standby RBSAssertion failed: no valid RBSTarget for pid=%d", (int)pid);
@@ -399,56 +399,77 @@ static BOOL tryAcquireRbsStandbyAssertion(pid_t pid) {
     Class cpuCls = NSClassFromString(@"RBSCPUAccessGrant");
     Class sleepCls = NSClassFromString(@"RBSPreventIdleSleepGrant");
     Class jetsamCls = NSClassFromString(@"RBSJetsamPriorityGrant");
-    Class resistCls = NSClassFromString(@"RBSResistTerminationGrant");
 
     id cpuUserInit = nil;
-    if (cpuCls) {
-        if ([cpuCls respondsToSelector:@selector(grantUserInitiated)]) {
-            cpuUserInit = [cpuCls grantUserInitiated];
-        } else if ([cpuCls respondsToSelector:@selector(grantWithUserInteractivity)]) {
-            cpuUserInit = [cpuCls grantWithUserInteractivity];
-        } else if ([cpuCls respondsToSelector:@selector(grant)]) {
-            cpuUserInit = [cpuCls grant];
+    id cpuBasic = nil;
+    id idleSleep = nil;
+    id jetsamGrant = nil;
+
+    @try {
+        if (cpuCls) {
+            if ([cpuCls respondsToSelector:@selector(grantUserInitiated)]) {
+                cpuUserInit = [cpuCls grantUserInitiated];
+            } else if ([cpuCls respondsToSelector:@selector(grantWithUserInteractivity)]) {
+                cpuUserInit = [cpuCls grantWithUserInteractivity];
+            } else if ([cpuCls respondsToSelector:@selector(grant)]) {
+                cpuUserInit = [cpuCls grant];
+            }
+            cpuBasic = [cpuCls respondsToSelector:@selector(grant)] ? [cpuCls grant] : cpuUserInit;
         }
+    } @catch (NSException *e) {
+        NSLog(@"[IPForCallTweak] RBSCPUAccessGrant exception: %@", e);
     }
-    id cpuBasic = (cpuCls && [cpuCls respondsToSelector:@selector(grant)]) ? [cpuCls grant] : cpuUserInit;
-    id idleSleep = (sleepCls && [sleepCls respondsToSelector:@selector(grant)]) ? [sleepCls grant] : nil;
-    id jetsam100 = (jetsamCls && [jetsamCls respondsToSelector:@selector(grantWithBand:)]) ? [jetsamCls grantWithBand:100] : nil;
-    id resist50 = (resistCls && [resistCls respondsToSelector:@selector(grantWithResistance:)]) ? [resistCls grantWithResistance:50] : nil;
+
+    @try {
+        if (sleepCls && [sleepCls respondsToSelector:@selector(grant)]) {
+            idleSleep = [sleepCls grant];
+        }
+    } @catch (NSException *e) {
+        NSLog(@"[IPForCallTweak] RBSPreventIdleSleepGrant exception: %@", e);
+    }
+
+    @try {
+        if (jetsamCls && [jetsamCls respondsToSelector:@selector(grantWithBand:)]) {
+            jetsamGrant = [jetsamCls grantWithBand:100];
+        }
+    } @catch (NSException *e) {
+        NSLog(@"[IPForCallTweak] RBSJetsamPriorityGrant exception: %@", e);
+    }
 
     NSMutableArray *tiers = [NSMutableArray array];
 
     NSMutableArray *t0 = [NSMutableArray array];
     if (cpuUserInit) [t0 addObject:cpuUserInit];
     if (idleSleep) [t0 addObject:idleSleep];
-    if (jetsam100) [t0 addObject:jetsam100];
-    if (resist50) [t0 addObject:resist50];
+    if (jetsamGrant) [t0 addObject:jetsamGrant];
     if (t0.count > 0) [tiers addObject:t0];
 
     NSMutableArray *t1 = [NSMutableArray array];
     if (cpuUserInit) [t1 addObject:cpuUserInit];
     if (idleSleep) [t1 addObject:idleSleep];
-    if (jetsam100) [t1 addObject:jetsam100];
     if (t1.count > 0 && t1.count != t0.count) [tiers addObject:t1];
 
     NSMutableArray *t2 = [NSMutableArray array];
     if (cpuBasic) [t2 addObject:cpuBasic];
-    if (idleSleep) [t2 addObject:idleSleep];
-    if (t2.count > 0) [tiers addObject:t2];
+    if (t2.count > 0 && !(t1.count == 1 && [t1[0] isEqual:cpuBasic])) [tiers addObject:t2];
 
     for (NSUInteger idx = 0; idx < tiers.count; idx++) {
         NSArray *attrs = tiers[idx];
-        id assertion = [(RBSAssertion *)[rbsAssertionCls alloc] initWithExplanation:@"IPForCallStandby" target:target attributes:attrs];
-        if (!assertion) continue;
-        NSError *err = nil;
-        BOOL ok = [assertion acquireWithError:&err];
-        NSLog(@"[IPForCallTweak] Standby RBSAssertion tier=%lu pid=%d acquired=%d err=%@", (unsigned long)idx, (int)pid, ok ? 1 : 0, err);
-        if (ok) {
-            gRbsAssertion = assertion;
-            gRbsTargetPid = pid;
-            return YES;
+        @try {
+            id assertion = [(RBSAssertion *)[rbsAssertionCls alloc] initWithExplanation:@"IPForCallStandby" target:target attributes:attrs];
+            if (!assertion) continue;
+            NSError *err = nil;
+            BOOL ok = [assertion acquireWithError:&err];
+            NSLog(@"[IPForCallTweak] Standby RBSAssertion tier=%lu pid=%d acquired=%d err=%@", (unsigned long)idx, (int)pid, ok ? 1 : 0, err);
+            if (ok) {
+                gRbsAssertion = assertion;
+                gRbsTargetPid = pid;
+                return YES;
+            }
+            [assertion invalidate];
+        } @catch (NSException *e) {
+            NSLog(@"[IPForCallTweak] RBSAssertion acquire exception tier=%lu: %@", (unsigned long)idx, e);
         }
-        [assertion invalidate];
     }
 
     return NO;
