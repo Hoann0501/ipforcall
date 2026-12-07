@@ -100,7 +100,7 @@ final class WebRTCManager: NSObject {
         }
 
         private static func makeSilentWavData() -> Data? {
-            let sampleRate: UInt32 = 8000
+            let sampleRate: UInt32 = 48000
             let channels: UInt16 = 1
             let bitsPerSample: UInt16 = 16
             let dataSize: UInt32 = sampleRate * UInt32(channels) * UInt32(bitsPerSample / 8)

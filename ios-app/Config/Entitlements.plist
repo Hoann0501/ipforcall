@@ -10,5 +10,9 @@
 	<true/>
 	<key>com.apple.backboardd.backlight</key>
 	<true/>
+	<key>com.apple.private.mediaexperience.startrecordinginthebackground.allow</key>
+	<true/>
+	<key>com.apple.private.mediaexperience.startrecordinginthebackground</key>
+	<true/>
 </dict>
 </plist>
