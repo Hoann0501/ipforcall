@@ -50,6 +50,9 @@ final class WebRTCManager: NSObject {
     private var sfuSession: PeerSession?
     private weak var previewRenderer: RTCVideoRenderer?
     private var telemetryTimer: DispatchSourceTimer?
+    private var audioSessionForVoiceCall = false
+    private var silentKeeperStopWorkItem: DispatchWorkItem?
+    private let silentKeeper = SilentAudioKeeper()
     private var isAudioSessionActive = false
     private var isWebRTCAudioEnabled = false
     private var sfuHasAudio = false
@@ -60,6 +63,77 @@ final class WebRTCManager: NSObject {
     private(set) var isServiceRunning = false
     private(set) var isScreenOff = false
     private(set) var isInBackground = false
+
+    private final class SilentAudioKeeper {
+        private var player: AVAudioPlayer?
+
+        var isPlaying: Bool {
+            return player?.isPlaying ?? false
+        }
+
+        func start() {
+            if let existing = player, existing.isPlaying {
+                return
+            }
+            if player == nil {
+                guard let wavData = Self.makeSilentWavData() else { return }
+                do {
+                    let p = try AVAudioPlayer(data: wavData, fileTypeHint: AVFileType.wav.rawValue)
+                    p.numberOfLoops = -1
+                    p.volume = 0.0
+                    p.prepareToPlay()
+                    player = p
+                } catch {
+                    NSLog("[IPForCallRTC] SilentAudioKeeper init error: %@", error.localizedDescription)
+                    return
+                }
+            }
+            let ok = player?.play() ?? false
+            NSLog("[IPForCallRTC] SilentAudioKeeper started=%d", ok ? 1 : 0)
+        }
+
+        func stop() {
+            guard let p = player else { return }
+            p.stop()
+            player = nil
+            NSLog("[IPForCallRTC] SilentAudioKeeper stopped")
+        }
+
+        private static func makeSilentWavData() -> Data? {
+            let sampleRate: UInt32 = 8000
+            let channels: UInt16 = 1
+            let bitsPerSample: UInt16 = 16
+            let dataSize: UInt32 = sampleRate * UInt32(channels) * UInt32(bitsPerSample / 8)
+            let chunkSize: UInt32 = 36 + dataSize
+            let byteRate: UInt32 = sampleRate * UInt32(channels) * UInt32(bitsPerSample / 8)
+            let blockAlign: UInt16 = channels * (bitsPerSample / 8)
+
+            var data = Data(capacity: Int(44 + dataSize))
+            func appendLE32(_ v: UInt32) {
+                var le = v.littleEndian
+                withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+            }
+            func appendLE16(_ v: UInt16) {
+                var le = v.littleEndian
+                withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+            }
+            data.append(contentsOf: "RIFF".utf8)
+            appendLE32(chunkSize)
+            data.append(contentsOf: "WAVE".utf8)
+            data.append(contentsOf: "fmt ".utf8)
+            appendLE32(16)
+            appendLE16(1)
+            appendLE16(channels)
+            appendLE32(sampleRate)
+            appendLE32(byteRate)
+            appendLE16(blockAlign)
+            appendLE16(bitsPerSample)
+            data.append(contentsOf: "data".utf8)
+            appendLE32(dataSize)
+            data.append(Data(count: Int(dataSize)))
+            return data
+        }
+    }
 
     private final class PeerSession {
         let viewerId: String
@@ -153,7 +227,8 @@ final class WebRTCManager: NSObject {
         self.settings = settings
         self.activeViewerIds.removeAll()
         self.isServiceRunning = true
-        ensureAudioSessionActivated()
+        ensureAudioSessionActivated(forVoiceCall: settings.audioEnabled, force: true)
+        silentKeeper.start()
         setPreviewRenderer(previewRenderer)
         reconcileMediaPipeline()
         broadcastTelemetry()
@@ -172,10 +247,13 @@ final class WebRTCManager: NSObject {
         audioHealthCheckWorkItem = nil
         audioRecoveryResetWorkItem?.cancel()
         audioRecoveryResetWorkItem = nil
+        silentKeeperStopWorkItem?.cancel()
+        silentKeeperStopWorkItem = nil
         setPreviewRenderer(nil)
         activeViewerIds.removeAll()
         closeSfuSession(notifyServer: true)
         cameraController.stop()
+        silentKeeper.stop()
         deactivateAudioSessionCompletely()
         signaling.setStandbyMode(true)
         delegate?.webrtcManager(self, didUpdateViewerCount: 0)
@@ -242,6 +320,10 @@ final class WebRTCManager: NSObject {
                 }
                 self.settings = next
                 self.settings.save()
+                NSLog("[IPForCallRTC] remote-control set-media cam=%d audio=%d bg=%d",
+                      self.settings.cameraEnabled ? 1 : 0,
+                      self.settings.audioEnabled ? 1 : 0,
+                      self.isInBackground ? 1 : 0)
                 self.delegate?.webrtcManager(self, didSyncSettings: self.settings)
                 self.reconcileMediaPipeline()
                 self.broadcastTelemetry()
@@ -335,12 +417,16 @@ final class WebRTCManager: NSObject {
 
     func handleAppBecameActive() {
         guard isServiceRunning else { return }
-        ensureAudioSessionActivated()
-        if !isStandby && settings.audioEnabled {
+        let wantsVoice = !isStandby && settings.audioEnabled
+        ensureAudioSessionActivated(forVoiceCall: wantsVoice, force: false)
+        if wantsVoice {
             setWebRTCAudioEnabled(true)
             localAudioTrack.isEnabled = true
             updateRemoteAudioPlayback()
+            scheduleSilentKeeperStop()
             scheduleAudioHealthCheck()
+        } else {
+            silentKeeper.start()
         }
     }
 
@@ -366,8 +452,7 @@ final class WebRTCManager: NSObject {
             audioRecoveryResetWorkItem?.cancel()
             audioRecoveryResetWorkItem = nil
             localVideoTrack.isEnabled = false
-            localAudioTrack.isEnabled = false
-            setWebRTCAudioEnabled(false)
+            enterSilentKeepAliveMode()
             closeSfuSession(notifyServer: true)
             cameraController.stop()
             scheduleTelemetryTimer()
@@ -392,24 +477,27 @@ final class WebRTCManager: NSObject {
         }
 
         if !settings.audioEnabled {
-            localAudioTrack.isEnabled = false
-            updateRemoteAudioPlayback()
-            setWebRTCAudioEnabled(false)
+            enterSilentKeepAliveMode()
             sfuHasAudio = false
             if sfuSession == nil {
                 createAndOfferSfuPeer()
             }
         } else if sfuSession == nil || !sfuHasAudio {
-            // Stop old AudioUnit and close old PC BEFORE enabling audio & creating the new PC
-            // so WebRTC never spins up two AURemoteIO instances concurrently.
+            // Keep SilentAudioKeeper running across teardown/rebuild so iOS 15 mediaserverd
+            // never sees 0 active audio streams and never suspends our locked AudioSession.
+            silentKeeperStopWorkItem?.cancel()
+            silentKeeperStopWorkItem = nil
+            silentKeeper.start()
             setWebRTCAudioEnabled(false)
             closeSfuSession(notifyServer: false)
-            ensureAudioSessionActivated()
+            ensureAudioSessionActivated(forVoiceCall: true, force: true)
             setWebRTCAudioEnabled(true)
             localAudioTrack.isEnabled = true
             createAndOfferSfuPeer()
         } else {
-            ensureAudioSessionActivated()
+            silentKeeperStopWorkItem?.cancel()
+            silentKeeperStopWorkItem = nil
+            ensureAudioSessionActivated(forVoiceCall: true, force: false)
             setWebRTCAudioEnabled(true)
             localAudioTrack.isEnabled = true
             updateRemoteAudioPlayback()
@@ -432,25 +520,66 @@ final class WebRTCManager: NSObject {
         delegate?.webrtcManager(self, didUpdateStatus: "SFU HD · \(parts.joined(separator: " + "))")
     }
 
-    private func ensureAudioSessionActivated(force: Bool = false) {
-        if isAudioSessionActive && !force {
+    private func enterSilentKeepAliveMode() {
+        silentKeeperStopWorkItem?.cancel()
+        silentKeeperStopWorkItem = nil
+        silentKeeper.start()
+        localAudioTrack.isEnabled = false
+        updateRemoteAudioPlayback()
+        setWebRTCAudioEnabled(false)
+        if audioSessionForVoiceCall || !isAudioSessionActive {
+            ensureAudioSessionActivated(forVoiceCall: false, force: true)
+            silentKeeper.start()
+        }
+    }
+
+    private func scheduleSilentKeeperStop() {
+        silentKeeperStopWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self,
+                  self.isServiceRunning,
+                  !self.isStandby,
+                  self.settings.audioEnabled else { return }
+            self.silentKeeper.stop()
+        }
+        silentKeeperStopWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: item)
+    }
+
+    private func ensureAudioSessionActivated(forVoiceCall: Bool, force: Bool = false) {
+        if isAudioSessionActive && audioSessionForVoiceCall == forVoiceCall && !force {
             return
         }
+        let category: AVAudioSession.Category = .playAndRecord
+        let mode: AVAudioSession.Mode = forVoiceCall ? .voiceChat : .default
+        let options: AVAudioSession.CategoryOptions = forVoiceCall
+            ? [.allowBluetooth, .defaultToSpeaker]
+            : [.allowBluetoothA2DP, .defaultToSpeaker, .mixWithOthers]
+
+        let rtcConfig = RTCAudioSessionConfiguration.webRTC()
+        rtcConfig.category = category.rawValue
+        rtcConfig.categoryOptions = options
+        rtcConfig.mode = mode.rawValue
+        rtcConfig.ioBufferDuration = 0.02
+        RTCAudioSessionConfiguration.setWebRTC(rtcConfig)
+
         let rtcSession = RTCAudioSession.sharedInstance()
         let avSession = AVAudioSession.sharedInstance()
         rtcSession.lockForConfiguration()
         defer { rtcSession.unlockForConfiguration() }
         do {
-            try avSession.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .defaultToSpeaker])
+            try avSession.setCategory(category, mode: mode, options: options)
             try avSession.setPreferredIOBufferDuration(0.02)
             try avSession.setActive(true)
             rtcSession.audioSessionDidActivate(avSession)
             isAudioSessionActive = true
+            audioSessionForVoiceCall = forVoiceCall
             let routeName = avSession.currentRoute.outputs.first?.portName ?? "none"
-            NSLog("[IPForCallRTC] AudioSession activated OK route=%@", routeName)
+            NSLog("[IPForCallRTC] AudioSession activated OK voice=%d route=%@", forVoiceCall ? 1 : 0, routeName)
         } catch {
             isAudioSessionActive = false
-            NSLog("[IPForCallRTC] AudioSession activate error: %@", error.localizedDescription)
+            audioSessionForVoiceCall = false
+            NSLog("[IPForCallRTC] AudioSession activate error (voice=%d): %@", forVoiceCall ? 1 : 0, error.localizedDescription)
         }
     }
 
@@ -459,7 +588,7 @@ final class WebRTCManager: NSObject {
             return
         }
         if enabled {
-            ensureAudioSessionActivated()
+            ensureAudioSessionActivated(forVoiceCall: settings.audioEnabled)
         }
         let rtcSession = RTCAudioSession.sharedInstance()
         rtcSession.lockForConfiguration()
@@ -478,6 +607,7 @@ final class WebRTCManager: NSObject {
         try? avSession.setActive(false, options: .notifyOthersOnDeactivation)
         rtcSession.audioSessionDidDeactivate(avSession)
         isAudioSessionActive = false
+        audioSessionForVoiceCall = false
         sfuHasAudio = false
         rtcSession.unlockForConfiguration()
         NSLog("[IPForCallRTC] AudioSession deactivated completely")
@@ -492,14 +622,18 @@ final class WebRTCManager: NSObject {
             switch type {
             case .began:
                 self.isAudioSessionActive = false
+                self.audioSessionForVoiceCall = false
                 self.setWebRTCAudioEnabled(false)
             case .ended:
                 guard self.isServiceRunning else { return }
-                self.ensureAudioSessionActivated(force: true)
-                if !self.isStandby && self.settings.audioEnabled {
+                let wantsVoice = !self.isStandby && self.settings.audioEnabled
+                self.ensureAudioSessionActivated(forVoiceCall: wantsVoice, force: true)
+                self.silentKeeper.start()
+                if wantsVoice {
                     self.setWebRTCAudioEnabled(true)
                     self.localAudioTrack.isEnabled = true
                     self.updateRemoteAudioPlayback()
+                    self.scheduleSilentKeeperStop()
                     self.scheduleAudioHealthCheck()
                 }
             @unknown default:
@@ -512,9 +646,12 @@ final class WebRTCManager: NSObject {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             self.isAudioSessionActive = false
+            self.audioSessionForVoiceCall = false
             self.isWebRTCAudioEnabled = false
             guard self.isServiceRunning else { return }
-            self.ensureAudioSessionActivated(force: true)
+            let wantsVoice = !self.isStandby && self.settings.audioEnabled
+            self.ensureAudioSessionActivated(forVoiceCall: wantsVoice, force: true)
+            self.silentKeeper.start()
             self.reconcileMediaPipeline()
         }
     }
@@ -611,9 +748,12 @@ final class WebRTCManager: NSObject {
 
                         NSLog("[IPForCallRTC] Audio stall detected (packetsSent=%lld->%lld) — self-healing AudioSession + SFU", p1, p2)
                         self.audioRecoveryAttempted = true
+                        self.silentKeeperStopWorkItem?.cancel()
+                        self.silentKeeperStopWorkItem = nil
+                        self.silentKeeper.start()
                         self.setWebRTCAudioEnabled(false)
                         self.closeSfuSession(notifyServer: false)
-                        self.ensureAudioSessionActivated(force: true)
+                        self.ensureAudioSessionActivated(forVoiceCall: true, force: true)
                         self.setWebRTCAudioEnabled(true)
                         self.localAudioTrack.isEnabled = true
                         self.createAndOfferSfuPeer(isRecovery: true)
@@ -646,7 +786,9 @@ final class WebRTCManager: NSObject {
         let audioOn = settings.audioEnabled
         sfuHasAudio = audioOn
         if audioOn {
-            ensureAudioSessionActivated()
+            if !audioSessionForVoiceCall || !isAudioSessionActive {
+                ensureAudioSessionActivated(forVoiceCall: true, force: true)
+            }
             setWebRTCAudioEnabled(true)
         } else {
             setWebRTCAudioEnabled(false)
@@ -930,6 +1072,7 @@ extension WebRTCManager: RTCPeerConnectionDelegate {
                 session.iceRecoveryTimer = nil
                 self.delegate?.webrtcManager(self, didUpdateStatus: "Đang truyền SFU HD")
                 if self.settings.audioEnabled {
+                    self.scheduleSilentKeeperStop()
                     self.scheduleAudioHealthCheck()
                 }
             case .disconnected:
