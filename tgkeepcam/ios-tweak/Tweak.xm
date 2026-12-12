@@ -110,6 +110,10 @@ typedef id (^TGKSceneTransitionBlock)(id);
 - (void)handleCaptureSessionInterrupted:(id)note;
 @end
 
+@interface CXProvider : NSObject
+- (void)reportNewIncomingCallWithUUID:(NSUUID *)UUID update:(id)update completion:(void (^)(NSError *error))completion;
+@end
+
 static os_unfair_lock gNotifyLock = OS_UNFAIR_LOCK_INIT;
 static int gTokEnabled = NOTIFY_TOKEN_INVALID;
 static int gTokAutoWake = NOTIFY_TOKEN_INVALID;
@@ -307,6 +311,13 @@ static BOOL shouldHoldTelegramAssertion(void) {
     return isTgKeepEnabled() && (isAutoWakeEnabled() || isTgVideoActive());
 }
 
+static BOOL shouldKeepTelegramAwake(void) {
+    if (gIsTelegram) {
+        return isTgKeepEnabled() && (isAutoWakeEnabled() || hasActiveCaptureSession());
+    }
+    return isTgKeepEnabled() && (isAutoWakeEnabled() || isTgVideoActive());
+}
+
 static void ensureTgkBacklightFrameworks(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -361,7 +372,7 @@ static void startTgkBlackoutKeepaliveTimer(void) {
     gTgkBlackoutKeepaliveTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
     dispatch_source_set_timer(
         gTgkBlackoutKeepaliveTimer,
-        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)),
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
         (uint64_t)(10 * NSEC_PER_SEC),
         1 * NSEC_PER_SEC
     );
@@ -698,7 +709,7 @@ static void startSpringBoardWatchdog(void) {
 %hook FBScene
 - (void)updateSettings:(id)settings withTransitionContext:(id)context completion:(id)completion {
     id selfObj = (id)self;
-    if (isTgKeepEnabled() && isTgVideoActive() && [selfObj respondsToSelector:@selector(identifier)]) {
+    if (shouldKeepTelegramAwake() && [selfObj respondsToSelector:@selector(identifier)]) {
         NSString *ident = [(id<TGKPrivateHelpers>)selfObj identifier];
         if ([ident isKindOfClass:[NSString class]] && [ident containsString:kTelegramBundleID]) {
             if ([settings respondsToSelector:@selector(setForeground:)]) {
@@ -720,7 +731,7 @@ static void startSpringBoardWatchdog(void) {
 
 - (void)updateSettingsWithBlock:(TGKSceneUpdateBlock)block {
     id selfObj = (id)self;
-    if (isTgKeepEnabled() && isTgVideoActive() && block && [selfObj respondsToSelector:@selector(identifier)]) {
+    if (shouldKeepTelegramAwake() && block && [selfObj respondsToSelector:@selector(identifier)]) {
         NSString *ident = [(id<TGKPrivateHelpers>)selfObj identifier];
         if ([ident isKindOfClass:[NSString class]] && [ident containsString:kTelegramBundleID]) {
             TGKSceneUpdateBlock wrapped = ^(id mutableSettings) {
@@ -747,7 +758,7 @@ static void startSpringBoardWatchdog(void) {
 
 - (void)updateSettingsWithTransitionBlock:(TGKSceneTransitionBlock)block {
     id selfObj = (id)self;
-    if (isTgKeepEnabled() && isTgVideoActive() && block && [selfObj respondsToSelector:@selector(identifier)]) {
+    if (shouldKeepTelegramAwake() && block && [selfObj respondsToSelector:@selector(identifier)]) {
         NSString *ident = [(id<TGKPrivateHelpers>)selfObj identifier];
         if ([ident isKindOfClass:[NSString class]] && [ident containsString:kTelegramBundleID]) {
             TGKSceneTransitionBlock wrapped = ^id(id mutableSettings) {
@@ -1056,7 +1067,7 @@ static IMP findOriginalImpForMethod(Class startClass, SEL sel, IMP replacementIm
 }
 
 static void tgk_swizzledAppLifecycle(id self, SEL _cmd, id arg1) {
-    if (isTgKeepEnabled() && hasActiveCaptureSession()) {
+    if (shouldKeepTelegramAwake()) {
         recordBlockedEvent(NSStringFromSelector(_cmd));
         return;
     }
@@ -1095,10 +1106,13 @@ static void swizzleSceneDelegateClass(Class cls) {
 
 static BOOL shouldBlockNotificationName(NSString *name) {
     if (!name || !gIsTelegram) return NO;
-    if (!isTgKeepEnabled() || !hasActiveCaptureSession()) return NO;
+    if (isTgKeepEnabled() && hasActiveCaptureSession() &&
+        [name isEqualToString:AVCaptureSessionWasInterruptedNotification]) {
+        return YES;
+    }
+    if (!shouldKeepTelegramAwake()) return NO;
     if ([name isEqualToString:UIApplicationWillResignActiveNotification] ||
         [name isEqualToString:UIApplicationDidEnterBackgroundNotification] ||
-        [name isEqualToString:AVCaptureSessionWasInterruptedNotification] ||
         [name isEqualToString:UIApplicationProtectedDataWillBecomeUnavailable]) {
         return YES;
     }
@@ -1161,10 +1175,19 @@ static BOOL shouldBlockNotificationName(NSString *name) {
 
 %end
 
+%hook CXProvider
+
+- (void)reportNewIncomingCallWithUUID:(NSUUID *)UUID update:(id)update completion:(void (^)(NSError *error))completion {
+    NSLog(@"[TGKeepCamTweak] CXProvider reportNewIncomingCall uuid=%@", UUID.UUIDString ?: @"nil");
+    %orig;
+}
+
+%end
+
 %hook UIApplication
 
 - (UIApplicationState)applicationState {
-    if (isTgKeepEnabled() && hasActiveCaptureSession()) {
+    if (shouldKeepTelegramAwake()) {
         return UIApplicationStateActive;
     }
     return %orig;
@@ -1182,7 +1205,7 @@ static BOOL shouldBlockNotificationName(NSString *name) {
 %hook UIScene
 
 - (UISceneActivationState)activationState {
-    if (isTgKeepEnabled() && hasActiveCaptureSession()) {
+    if (shouldKeepTelegramAwake()) {
         return UISceneActivationStateForegroundActive;
     }
     return %orig;
@@ -1341,6 +1364,7 @@ static void handleDarwinNotification(
         %init(MediaserverdHooks);
     } else if ([bundleID isEqualToString:kTelegramBundleID] || [procName isEqualToString:@"Telegram"]) {
         gIsTelegram = YES;
+        dlopen("/System/Library/Frameworks/CallKit.framework/CallKit", RTLD_LAZY);
         gCaptureLock = [[NSObject alloc] init];
         gActiveCaptureSessions = [NSHashTable weakObjectsHashTable];
         gSwizzleLock = [[NSObject alloc] init];
