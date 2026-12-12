@@ -171,7 +171,7 @@ final class MainViewController: UIViewController {
         controlsStack.addArrangedSubview(makeSeparator())
         controlsStack.addArrangedSubview(makeSwitchRow(
             title: "Tự tắt màn hình khi gọi Video",
-            subtitle: "Tắt đèn nền 0% sau ~3.5s vào cuộc gọi (nhấn Nguồn/Home để sáng)",
+            subtitle: "Tắt đèn nền 0% sau ~3.5s vào gọi & tự khóa tắt màn sau khi kết thúc (chống bấm nhầm)",
             toggle: autoScreenOffSwitch
         ))
 
@@ -258,7 +258,7 @@ final class MainViewController: UIViewController {
         tipLabel.numberOfLines = 0
         tipLabel.font = .systemFont(ofSize: 12, weight: .regular)
         tipLabel.textColor = UIColor(white: 0.66, alpha: 1)
-        tipLabel.text = "Gợi ý: iOS đã bật Tự động trả lời cuộc gọi (3s). Khi có cuộc gọi Video đến, máy tự bắt máy -> ~3.5s sau đèn nền tự tắt về 0% (không làm ngắt cuộc gọi). Sau khi khởi động lại máy, chỉ cần Jailbreak lại rồi mở TGKeepCam thấy đèn xanh là xong."
+        tipLabel.text = "Gợi ý: iOS đã bật Tự động trả lời cuộc gọi (3s). Khi có cuộc gọi Video đến, máy tự bắt máy -> ~3.5s sau đèn nền tự tắt về 0% (không ngắt cuộc gọi), và khi cúp máy sẽ tự khóa tắt màn hình luôn chống bấm nhầm (nhấn Nguồn/Home để đánh thức lại bình thường)."
         tipCard.addSubview(tipLabel)
         pinEdge(tipLabel, to: tipCard, inset: 12)
         contentStack.addArrangedSubview(tipCard)
