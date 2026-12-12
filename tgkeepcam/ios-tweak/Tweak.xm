@@ -1,0 +1,1081 @@
+#import <AVFoundation/AVFoundation.h>
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import <dlfcn.h>
+#import <errno.h>
+#import <notify.h>
+#import <objc/runtime.h>
+#import <os/lock.h>
+#import <signal.h>
+#import <time.h>
+#import <unistd.h>
+
+static NSString *const kTGKPrefsPath = @"/var/mobile/Library/Preferences/com.tgkeepcam.prefs.plist";
+static NSString *const kTelegramBundleID = @"ph.telegra.Telegraph";
+
+typedef void (^TGKSceneUpdateBlock)(id);
+typedef id (^TGKSceneTransitionBlock)(id);
+
+@protocol TGKPrivateHelpers
+@optional
+- (NSString *)identifier;
+- (NSString *)applicationID;
+- (void)setForeground:(BOOL)foreground;
+- (void)setOccluded:(BOOL)occluded;
+- (void)setUnderLock:(BOOL)underLock;
+- (void)setDeactivationReasons:(NSUInteger)reasons;
+@end
+
+@interface FBScene : NSObject
+- (NSString *)identifier;
+@end
+
+@interface BKSProcessAssertion : NSObject
+- (instancetype)initWithBundleIdentifier:(NSString *)bundleIdentifier flags:(unsigned int)flags reason:(unsigned int)reason name:(NSString *)name withHandler:(void (^)(BOOL acquired))handler;
+- (BOOL)valid;
+- (void)invalidate;
+@end
+
+@interface RBSProcessIdentifier : NSObject
++ (instancetype)identifierWithPid:(pid_t)pid;
+@end
+
+@interface RBSProcessIdentity : NSObject
++ (instancetype)identityForEmbeddedApplicationIdentifier:(NSString *)appIdentifier;
+@end
+
+@interface RBSTarget : NSObject
++ (instancetype)targetWithPid:(pid_t)pid;
++ (instancetype)targetWithProcessIdentifier:(id)identifier;
++ (instancetype)targetWithProcessIdentity:(id)identity;
+@end
+
+@interface RBSCPUAccessGrant : NSObject
++ (instancetype)grant;
++ (instancetype)grantUserInitiated;
++ (instancetype)grantWithUserInteractivity;
+@end
+
+@interface RBSJetsamPriorityGrant : NSObject
++ (instancetype)grantWithBand:(unsigned int)band;
+@end
+
+@interface RBSPreventIdleSleepGrant : NSObject
++ (instancetype)grant;
+@end
+
+@interface RBSAssertion : NSObject
+- (instancetype)initWithExplanation:(NSString *)explanation target:(id)target attributes:(NSArray *)attributes;
+- (BOOL)acquireWithError:(NSError **)error;
+- (oneway void)invalidate;
+- (BOOL)isValid;
+@end
+
+@interface FigCaptureClientSessionMonitor : NSObject
++ (int)_applicationStateForBKSApplicationState:(unsigned int)state clientType:(int)clientType;
++ (int)_applicationStateForBKSApplicationState:(unsigned int)state clientType:(int)clientType applicationID:(id)appID;
+- (NSString *)applicationID;
+- (int)applicationState;
+@end
+
+@interface FigCaptureDisplayLayoutMonitor : NSObject
+- (BOOL)isOnLockScreen;
+- (BOOL)isOnHomeScreen;
+@end
+
+@interface AVCaptureSession (TGKPrivate)
+- (void)_handleNotification:(NSNotification *)note;
+@end
+
+@interface RTCCameraVideoCapturer : NSObject
+- (void)handleCaptureSessionInterrupted:(id)note;
+@end
+
+static os_unfair_lock gNotifyLock = OS_UNFAIR_LOCK_INIT;
+static int gTokEnabled = NOTIFY_TOKEN_INVALID;
+static int gTokSbPid = NOTIFY_TOKEN_INVALID;
+static int gTokMsPid = NOTIFY_TOKEN_INVALID;
+static int gTokTgPid = NOTIFY_TOKEN_INVALID;
+static int gTokSbPing = NOTIFY_TOKEN_INVALID;
+static int gTokMsPing = NOTIFY_TOKEN_INVALID;
+static int gTokTgPing = NOTIFY_TOKEN_INVALID;
+static int gTokMsHits = NOTIFY_TOKEN_INVALID;
+static int gTokTgVideoActive = NOTIFY_TOKEN_INVALID;
+static int gTokTgHeartbeat = NOTIFY_TOKEN_INVALID;
+static int gTokTgBlocked = NOTIFY_TOKEN_INVALID;
+
+static BOOL gIsSpringBoard = NO;
+static BOOL gIsMediaserverd = NO;
+static BOOL gIsTelegram = NO;
+
+static uint64_t gSbPingCount = 0;
+static uint64_t gMsPingCount = 0;
+static uint64_t gTgPingCount = 0;
+static uint64_t gMsHitCount = 0;
+static uint64_t gBlockedCount = 0;
+
+static BKSProcessAssertion *gStandbyAssertion = nil;
+static id gRbsAssertion = nil;
+static pid_t gRbsTargetPid = 0;
+static dispatch_source_t gSbWatchdogTimer = nil;
+
+static NSHashTable<AVCaptureSession *> *gActiveCaptureSessions = nil;
+static id gCaptureLock = nil;
+static dispatch_source_t gTgHeartbeatTimer = nil;
+
+static id gSwizzleLock = nil;
+static NSMutableDictionary<NSValue *, NSValue *> *gOrigMethodImps = nil;
+
+static uint64_t tgkReadState(const char *name, int *tokenPtr) {
+    uint64_t val = 0;
+    os_unfair_lock_lock(&gNotifyLock);
+    if (*tokenPtr == NOTIFY_TOKEN_INVALID) {
+        notify_register_check(name, tokenPtr);
+    }
+    if (*tokenPtr != NOTIFY_TOKEN_INVALID) {
+        if (notify_get_state(*tokenPtr, &val) != NOTIFY_STATUS_OK) {
+            val = 0;
+        }
+    }
+    os_unfair_lock_unlock(&gNotifyLock);
+    return val;
+}
+
+static void tgkWriteState(const char *name, int *tokenPtr, uint64_t val) {
+    os_unfair_lock_lock(&gNotifyLock);
+    if (*tokenPtr == NOTIFY_TOKEN_INVALID) {
+        notify_register_check(name, tokenPtr);
+    }
+    if (*tokenPtr != NOTIFY_TOKEN_INVALID) {
+        notify_set_state(*tokenPtr, val);
+    }
+    os_unfair_lock_unlock(&gNotifyLock);
+}
+
+static BOOL isTgKeepEnabled(void) {
+    uint64_t val = tgkReadState("com.tgkeepcam.enabled", &gTokEnabled);
+    // 0 = unset (default ON), 1 = enabled, 2 = explicitly disabled
+    return val != 2;
+}
+
+static BOOL hasActiveCaptureSession(void) {
+    if (!gCaptureLock || !gActiveCaptureSessions) return NO;
+    @synchronized (gCaptureLock) {
+        return gActiveCaptureSessions.allObjects.count > 0;
+    }
+}
+
+static pid_t readTelegramPidIfAlive(void) {
+    uint64_t raw = tgkReadState("com.tgkeepcam.tweak.tg", &gTokTgPid);
+    if (raw == 0) return 0;
+    pid_t pid = (pid_t)raw;
+    if (pid <= 1) return 0;
+    if (kill(pid, 0) == 0 || errno == EPERM) {
+        return pid;
+    }
+    if (errno == ESRCH) {
+        // Telegram exited or was force-closed; clean up stale state.
+        tgkWriteState("com.tgkeepcam.tweak.tg", &gTokTgPid, 0);
+        tgkWriteState("com.tgkeepcam.tg.video_active", &gTokTgVideoActive, 0);
+        tgkWriteState("com.tgkeepcam.tg.heartbeat", &gTokTgHeartbeat, 0);
+    }
+    return 0;
+}
+
+static BOOL isTgVideoActive(void) {
+    if (gIsTelegram) {
+        return hasActiveCaptureSession();
+    }
+    uint64_t active = tgkReadState("com.tgkeepcam.tg.video_active", &gTokTgVideoActive);
+    if (active != 1) {
+        return NO;
+    }
+    if (gIsSpringBoard && readTelegramPidIfAlive() == 0) {
+        return NO;
+    }
+    uint64_t hb = tgkReadState("com.tgkeepcam.tg.heartbeat", &gTokTgHeartbeat);
+    if (hb > 0) {
+        uint64_t now = (uint64_t)time(NULL);
+        if (now > hb && (now - hb) > 60) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+static void recordBlockedEvent(NSString *label) {
+    os_unfair_lock_lock(&gNotifyLock);
+    gBlockedCount++;
+    uint64_t count = gBlockedCount;
+    if (gTokTgBlocked == NOTIFY_TOKEN_INVALID) {
+        notify_register_check("com.tgkeepcam.tg.blocked_events", &gTokTgBlocked);
+    }
+    if (gTokTgBlocked != NOTIFY_TOKEN_INVALID) {
+        notify_set_state(gTokTgBlocked, count);
+    }
+    os_unfair_lock_unlock(&gNotifyLock);
+    NSLog(@"[TGKeepCamTweak] suppressed=%@ total=%llu", label ?: @"(nil)", (unsigned long long)count);
+}
+
+static void recordMsHit(void) {
+    os_unfair_lock_lock(&gNotifyLock);
+    gMsHitCount++;
+    uint64_t count = gMsHitCount;
+    if (gTokMsHits == NOTIFY_TOKEN_INVALID) {
+        notify_register_check("com.tgkeepcam.ms.hits", &gTokMsHits);
+    }
+    if (gTokMsHits != NOTIFY_TOKEN_INVALID) {
+        notify_set_state(gTokMsHits, count);
+    }
+    os_unfair_lock_unlock(&gNotifyLock);
+}
+
+#pragma mark - SpringBoard Standby Assertions & Scene Hooks
+
+static BOOL loadPersistedEnabledPref(void) {
+    NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:kTGKPrefsPath];
+    if ([dict isKindOfClass:[NSDictionary class]]) {
+        id val = dict[@"enabled"];
+        if ([val respondsToSelector:@selector(boolValue)]) {
+            return [val boolValue];
+        }
+    }
+    return YES;
+}
+
+static void savePersistedEnabledPref(BOOL enabled) {
+    NSDictionary *dict = @{ @"enabled": @(enabled) };
+    [dict writeToFile:kTGKPrefsPath atomically:YES];
+}
+
+static BOOL isRbsAssertionValid(id assertion) {
+    if (!assertion) return NO;
+    if ([assertion respondsToSelector:@selector(isValid)]) {
+        return [(RBSAssertion *)assertion isValid];
+    }
+    if ([assertion respondsToSelector:@selector(valid)]) {
+        return [(BKSProcessAssertion *)assertion valid];
+    }
+    return NO;
+}
+
+static void invalidateStandbyAssertion(void) {
+    if (gRbsAssertion) {
+        [(RBSAssertion *)gRbsAssertion invalidate];
+        gRbsAssertion = nil;
+    }
+    gRbsTargetPid = 0;
+    if (gStandbyAssertion) {
+        [gStandbyAssertion invalidate];
+        gStandbyAssertion = nil;
+    }
+}
+
+static void acquireBksFallbackStep(NSUInteger index) {
+    static const unsigned int reasons[] = { 10000, 7 };
+    if (index >= 2) return;
+    unsigned int reason = reasons[index];
+    dlopen("/System/Library/PrivateFrameworks/AssertionServices.framework/AssertionServices", RTLD_LAZY);
+    Class cls = NSClassFromString(@"BKSProcessAssertion");
+    if (!cls) return;
+    gStandbyAssertion = [(BKSProcessAssertion *)[cls alloc]
+        initWithBundleIdentifier:kTelegramBundleID
+        flags:(1 | 2 | 4 | 8)
+        reason:reason
+        name:@"TGKeepCamStandby"
+        withHandler:^(BOOL acquired) {
+            NSLog(@"[TGKeepCamTweak] Standby BKSProcessAssertion reason=%u acquired=%d", reason, acquired ? 1 : 0);
+            if (!acquired && (index + 1) < 2) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (isTgKeepEnabled() && isTgVideoActive()) {
+                        if (gStandbyAssertion) {
+                            [gStandbyAssertion invalidate];
+                            gStandbyAssertion = nil;
+                        }
+                        acquireBksFallbackStep(index + 1);
+                    }
+                });
+            }
+        }];
+}
+
+static BOOL tryAcquireRbsStandbyAssertion(pid_t pid) {
+    dlopen("/System/Library/PrivateFrameworks/RunningBoardServices.framework/RunningBoardServices", RTLD_LAZY);
+    Class rbsTargetCls = NSClassFromString(@"RBSTarget");
+    Class rbsProcIdCls = NSClassFromString(@"RBSProcessIdentifier");
+    Class rbsProcIdentityCls = NSClassFromString(@"RBSProcessIdentity");
+    Class rbsAssertionCls = NSClassFromString(@"RBSAssertion");
+    if (!rbsTargetCls || !rbsAssertionCls) {
+        return NO;
+    }
+
+    id target = nil;
+    @try {
+        if (pid > 0) {
+            if ([rbsTargetCls respondsToSelector:@selector(targetWithPid:)]) {
+                target = [rbsTargetCls targetWithPid:pid];
+            } else if (rbsProcIdCls && [rbsProcIdCls respondsToSelector:@selector(identifierWithPid:)] && [rbsTargetCls respondsToSelector:@selector(targetWithProcessIdentifier:)]) {
+                id procId = [rbsProcIdCls identifierWithPid:pid];
+                if (procId) {
+                    target = [rbsTargetCls targetWithProcessIdentifier:procId];
+                }
+            }
+        }
+        if (!target && rbsProcIdentityCls && [rbsProcIdentityCls respondsToSelector:@selector(identityForEmbeddedApplicationIdentifier:)] && [rbsTargetCls respondsToSelector:@selector(targetWithProcessIdentity:)]) {
+            id identity = [rbsProcIdentityCls identityForEmbeddedApplicationIdentifier:kTelegramBundleID];
+            if (identity) {
+                target = [rbsTargetCls targetWithProcessIdentity:identity];
+            }
+        }
+    } @catch (NSException *e) {
+        NSLog(@"[TGKeepCamTweak] RBSTarget exception: %@", e);
+    }
+    if (!target) {
+        return NO;
+    }
+
+    Class cpuCls = NSClassFromString(@"RBSCPUAccessGrant");
+    Class sleepCls = NSClassFromString(@"RBSPreventIdleSleepGrant");
+    Class jetsamCls = NSClassFromString(@"RBSJetsamPriorityGrant");
+
+    id cpuUserInit = nil;
+    id cpuBasic = nil;
+    id idleSleep = nil;
+    id jetsamGrant = nil;
+
+    @try {
+        if (cpuCls) {
+            if ([cpuCls respondsToSelector:@selector(grantUserInitiated)]) {
+                cpuUserInit = [cpuCls grantUserInitiated];
+            } else if ([cpuCls respondsToSelector:@selector(grantWithUserInteractivity)]) {
+                cpuUserInit = [cpuCls grantWithUserInteractivity];
+            } else if ([cpuCls respondsToSelector:@selector(grant)]) {
+                cpuUserInit = [cpuCls grant];
+            }
+            cpuBasic = [cpuCls respondsToSelector:@selector(grant)] ? [cpuCls grant] : cpuUserInit;
+        }
+        if (sleepCls && [sleepCls respondsToSelector:@selector(grant)]) {
+            idleSleep = [sleepCls grant];
+        }
+        if (jetsamCls && [jetsamCls respondsToSelector:@selector(grantWithBand:)]) {
+            jetsamGrant = [jetsamCls grantWithBand:100];
+        }
+    } @catch (NSException *e) {}
+
+    NSMutableArray *tiers = [NSMutableArray array];
+    NSMutableArray *t0 = [NSMutableArray array];
+    if (cpuUserInit) [t0 addObject:cpuUserInit];
+    if (idleSleep) [t0 addObject:idleSleep];
+    if (jetsamGrant) [t0 addObject:jetsamGrant];
+    if (t0.count > 0) [tiers addObject:t0];
+
+    NSMutableArray *t1 = [NSMutableArray array];
+    if (cpuUserInit) [t1 addObject:cpuUserInit];
+    if (idleSleep) [t1 addObject:idleSleep];
+    if (t1.count > 0 && t1.count != t0.count) [tiers addObject:t1];
+
+    NSMutableArray *t2 = [NSMutableArray array];
+    if (cpuBasic) [t2 addObject:cpuBasic];
+    if (t2.count > 0) [tiers addObject:t2];
+
+    for (NSUInteger idx = 0; idx < tiers.count; idx++) {
+        NSArray *attrs = tiers[idx];
+        @try {
+            id assertion = [(RBSAssertion *)[rbsAssertionCls alloc] initWithExplanation:@"TGKeepCamStandby" target:target attributes:attrs];
+            if (!assertion) continue;
+            NSError *err = nil;
+            BOOL ok = [assertion acquireWithError:&err];
+            NSLog(@"[TGKeepCamTweak] Standby RBSAssertion tier=%lu pid=%d acquired=%d err=%@", (unsigned long)idx, (int)pid, ok ? 1 : 0, err);
+            if (ok) {
+                gRbsAssertion = assertion;
+                gRbsTargetPid = pid;
+                return YES;
+            }
+            [assertion invalidate];
+        } @catch (NSException *e) {}
+    }
+    return NO;
+}
+
+static void ensureStandbyAssertion(void) {
+    pid_t pid = readTelegramPidIfAlive();
+    if (isRbsAssertionValid(gRbsAssertion) && (pid == 0 || gRbsTargetPid == pid)) {
+        return;
+    }
+    if (!gRbsAssertion && gStandbyAssertion && [gStandbyAssertion valid] && (pid == 0 || gRbsTargetPid == pid)) {
+        return;
+    }
+    invalidateStandbyAssertion();
+    if (!tryAcquireRbsStandbyAssertion(pid)) {
+        gRbsTargetPid = pid;
+        acquireBksFallbackStep(0);
+    }
+}
+
+static void startSpringBoardWatchdog(void) {
+    if (gSbWatchdogTimer) return;
+    gSbWatchdogTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(
+        gSbWatchdogTimer,
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)),
+        (uint64_t)(15 * NSEC_PER_SEC),
+        2 * NSEC_PER_SEC
+    );
+    dispatch_source_set_event_handler(gSbWatchdogTimer, ^{
+        tgkWriteState("com.tgkeepcam.tweak.sb", &gTokSbPid, (uint64_t)getpid());
+        if (isTgKeepEnabled() && isTgVideoActive()) {
+            ensureStandbyAssertion();
+        } else {
+            invalidateStandbyAssertion();
+        }
+    });
+    dispatch_resume(gSbWatchdogTimer);
+}
+
+%group SpringBoardHooks
+
+%hook FBScene
+- (void)updateSettings:(id)settings withTransitionContext:(id)context completion:(id)completion {
+    id selfObj = (id)self;
+    if (isTgKeepEnabled() && isTgVideoActive() && [selfObj respondsToSelector:@selector(identifier)]) {
+        NSString *ident = [(id<TGKPrivateHelpers>)selfObj identifier];
+        if ([ident isKindOfClass:[NSString class]] && [ident containsString:kTelegramBundleID]) {
+            if ([settings respondsToSelector:@selector(setForeground:)]) {
+                [(id<TGKPrivateHelpers>)settings setForeground:YES];
+            }
+            if ([settings respondsToSelector:@selector(setOccluded:)]) {
+                [(id<TGKPrivateHelpers>)settings setOccluded:NO];
+            }
+            if ([settings respondsToSelector:@selector(setUnderLock:)]) {
+                [(id<TGKPrivateHelpers>)settings setUnderLock:NO];
+            }
+            if ([settings respondsToSelector:@selector(setDeactivationReasons:)]) {
+                [(id<TGKPrivateHelpers>)settings setDeactivationReasons:0];
+            }
+        }
+    }
+    %orig;
+}
+
+- (void)updateSettingsWithBlock:(TGKSceneUpdateBlock)block {
+    id selfObj = (id)self;
+    if (isTgKeepEnabled() && isTgVideoActive() && block && [selfObj respondsToSelector:@selector(identifier)]) {
+        NSString *ident = [(id<TGKPrivateHelpers>)selfObj identifier];
+        if ([ident isKindOfClass:[NSString class]] && [ident containsString:kTelegramBundleID]) {
+            TGKSceneUpdateBlock wrapped = ^(id mutableSettings) {
+                block(mutableSettings);
+                if ([mutableSettings respondsToSelector:@selector(setForeground:)]) {
+                    [(id<TGKPrivateHelpers>)mutableSettings setForeground:YES];
+                }
+                if ([mutableSettings respondsToSelector:@selector(setOccluded:)]) {
+                    [(id<TGKPrivateHelpers>)mutableSettings setOccluded:NO];
+                }
+                if ([mutableSettings respondsToSelector:@selector(setUnderLock:)]) {
+                    [(id<TGKPrivateHelpers>)mutableSettings setUnderLock:NO];
+                }
+                if ([mutableSettings respondsToSelector:@selector(setDeactivationReasons:)]) {
+                    [(id<TGKPrivateHelpers>)mutableSettings setDeactivationReasons:0];
+                }
+            };
+            %orig(wrapped);
+            return;
+        }
+    }
+    %orig;
+}
+
+- (void)updateSettingsWithTransitionBlock:(TGKSceneTransitionBlock)block {
+    id selfObj = (id)self;
+    if (isTgKeepEnabled() && isTgVideoActive() && block && [selfObj respondsToSelector:@selector(identifier)]) {
+        NSString *ident = [(id<TGKPrivateHelpers>)selfObj identifier];
+        if ([ident isKindOfClass:[NSString class]] && [ident containsString:kTelegramBundleID]) {
+            TGKSceneTransitionBlock wrapped = ^id(id mutableSettings) {
+                id ctx = block(mutableSettings);
+                if ([mutableSettings respondsToSelector:@selector(setForeground:)]) {
+                    [(id<TGKPrivateHelpers>)mutableSettings setForeground:YES];
+                }
+                if ([mutableSettings respondsToSelector:@selector(setOccluded:)]) {
+                    [(id<TGKPrivateHelpers>)mutableSettings setOccluded:NO];
+                }
+                if ([mutableSettings respondsToSelector:@selector(setUnderLock:)]) {
+                    [(id<TGKPrivateHelpers>)mutableSettings setUnderLock:NO];
+                }
+                if ([mutableSettings respondsToSelector:@selector(setDeactivationReasons:)]) {
+                    [(id<TGKPrivateHelpers>)mutableSettings setDeactivationReasons:0];
+                }
+                return ctx;
+            };
+            %orig(wrapped);
+            return;
+        }
+    }
+    %orig;
+}
+%end
+
+%end
+
+#pragma mark - Mediaserverd Camera Keep-Alive Hooks
+
+static BOOL isTelegramMonitor(id obj) {
+    if (!obj) return NO;
+    @try {
+        if ([obj respondsToSelector:@selector(applicationID)]) {
+            NSString *appID = [(id<TGKPrivateHelpers>)obj applicationID];
+            if ([appID isKindOfClass:[NSString class]] && [appID isEqualToString:kTelegramBundleID]) {
+                return YES;
+            }
+        }
+        id client = [obj valueForKey:@"_client"];
+        if (client && [client respondsToSelector:@selector(applicationID)]) {
+            NSString *appID = [(id<TGKPrivateHelpers>)client applicationID];
+            if ([appID isKindOfClass:[NSString class]] && [appID isEqualToString:kTelegramBundleID]) {
+                return YES;
+            }
+        }
+    } @catch (NSException *e) {}
+    return NO;
+}
+
+static const void *kTGKReachedForegroundKey = &kTGKReachedForegroundKey;
+static const void *kTGKLoggedSkipKey = &kTGKLoggedSkipKey;
+
+static int rawMonitorAppState(id obj) {
+    if (!obj) return -1;
+    @try {
+        id val = [obj valueForKey:@"_applicationState"];
+        if ([val respondsToSelector:@selector(intValue)]) {
+            return [val intValue];
+        }
+    } @catch (NSException *e) {}
+    return -1;
+}
+
+static BOOL hasMonitorReachedForeground(id obj) {
+    return [objc_getAssociatedObject(obj, kTGKReachedForegroundKey) boolValue];
+}
+
+static void markMonitorReachedForeground(id obj) {
+    objc_setAssociatedObject(obj, kTGKReachedForegroundKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static int getNativeForegroundAppState(void) {
+    static int cached = -1;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class cls = %c(FigCaptureClientSessionMonitor);
+        if (cls && [cls respondsToSelector:@selector(_applicationStateForBKSApplicationState:clientType:)]) {
+            cached = [cls _applicationStateForBKSApplicationState:8 clientType:1];
+        } else if (cls && [cls respondsToSelector:@selector(_applicationStateForBKSApplicationState:clientType:applicationID:)]) {
+            cached = [cls _applicationStateForBKSApplicationState:8 clientType:1 applicationID:kTelegramBundleID];
+        }
+        if (cached < 0) {
+            cached = 1;
+        }
+    });
+    return cached;
+}
+
+%group MediaserverdHooks
+
+%hook FigCaptureClientSessionMonitor
+
++ (int)_applicationStateForBKSApplicationState:(unsigned int)state clientType:(int)clientType applicationID:(id)appID {
+    if (isTgKeepEnabled() && isTgVideoActive() && [appID isKindOfClass:[NSString class]] && [appID isEqualToString:kTelegramBundleID]) {
+        recordMsHit();
+        return %orig(8, clientType, appID);
+    }
+    return %orig;
+}
+
+- (int)applicationState {
+    if (isTgKeepEnabled() && isTgVideoActive() && isTelegramMonitor(self)) {
+        int fg = getNativeForegroundAppState();
+        if (fg >= 0 && (hasMonitorReachedForeground(self) || rawMonitorAppState(self) == fg)) {
+            markMonitorReachedForeground(self);
+            return fg;
+        }
+    }
+    return %orig;
+}
+
+- (int)_resolveApplicationState {
+    if (isTgKeepEnabled() && isTgVideoActive() && isTelegramMonitor(self)) {
+        recordMsHit();
+        int fg = getNativeForegroundAppState();
+        if (fg >= 0) return fg;
+    }
+    return %orig;
+}
+
+- (void)_handleApplicationStateChange:(unsigned int)state {
+    if (isTgKeepEnabled() && isTgVideoActive() && isTelegramMonitor(self)) {
+        recordMsHit();
+        %orig(8);
+        return;
+    }
+    %orig;
+}
+
+- (void)_handleBKSApplicationStateChange:(uintptr_t)state {
+    if (isTgKeepEnabled() && isTgVideoActive() && isTelegramMonitor(self)) {
+        int fg = getNativeForegroundAppState();
+        if (fg >= 0 && (hasMonitorReachedForeground(self) || rawMonitorAppState(self) == fg)) {
+            markMonitorReachedForeground(self);
+            recordMsHit();
+            return;
+        }
+    }
+    %orig;
+}
+
+- (void)_updateClientStateCondition:(void *)condition newValue:(id)newValue {
+    if (isTgKeepEnabled() && isTgVideoActive() && isTelegramMonitor(self)) {
+        recordMsHit();
+        int fg = getNativeForegroundAppState();
+        if (fg >= 0 && (hasMonitorReachedForeground(self) || rawMonitorAppState(self) == fg)) {
+            markMonitorReachedForeground(self);
+            if (!objc_getAssociatedObject(self, kTGKLoggedSkipKey)) {
+                objc_setAssociatedObject(self, kTGKLoggedSkipKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                NSLog(@"[TGKeepCamTweak] MS hook keeping foreground condition for %@ (fg=%d)", kTelegramBundleID, fg);
+            }
+            return;
+        }
+        %orig;
+        if (fg >= 0 && rawMonitorAppState(self) == fg) {
+            markMonitorReachedForeground(self);
+        }
+        return;
+    }
+    %orig;
+}
+
+- (void)deviceLockStateMonitor:(id)monitor didUpdateDeviceLockState:(int)locked {
+    if (isTgKeepEnabled() && isTgVideoActive() && isTelegramMonitor(self)) {
+        recordMsHit();
+        NSLog(@"[TGKeepCamTweak] MS hook suppressed deviceLockState=%d for %@", locked, kTelegramBundleID);
+        return;
+    }
+    %orig;
+}
+
+- (void)_handleAudioInterruptionChange:(int)state {
+    if (isTgKeepEnabled() && isTgVideoActive() && isTelegramMonitor(self) && state != 0) {
+        recordMsHit();
+        NSLog(@"[TGKeepCamTweak] MS hook suppressed audioInterruptionChange=%d for %@", state, kTelegramBundleID);
+        return;
+    }
+    %orig;
+}
+
+- (void)layoutMonitor:(id)monitor didUpdateLayout:(id)layout {
+    if (isTgKeepEnabled() && isTgVideoActive() && isTelegramMonitor(self)) {
+        recordMsHit();
+        return;
+    }
+    %orig;
+}
+
+- (void)layoutMonitor:(id)monitor didUpdateLayoutWithForegroundApps:(id)apps layoutState:(int)layoutState {
+    if (isTgKeepEnabled() && isTgVideoActive() && isTelegramMonitor(self)) {
+        recordMsHit();
+        return;
+    }
+    %orig;
+}
+
+- (void)layoutMonitor:(id)monitor didUpdateLayoutWithForegroundApps:(id)apps obscuredApps:(id)obscured transitioningApps:(id)trans pipApps:(id)pip {
+    if (isTgKeepEnabled() && isTgVideoActive() && isTelegramMonitor(self)) {
+        recordMsHit();
+        return;
+    }
+    %orig;
+}
+
+- (void)layoutMonitor:(id)monitor didUpdateLayoutWithForegroundApps:(id)apps obscuredApps:(id)obscured transitioningApps:(id)trans pipApps:(id)pip siriVisible:(BOOL)siri contactlessUIServiceVisible:(BOOL)contactless {
+    if (isTgKeepEnabled() && isTgVideoActive() && isTelegramMonitor(self)) {
+        int fg = getNativeForegroundAppState();
+        recordMsHit();
+        if (fg >= 0 && (hasMonitorReachedForeground(self) || rawMonitorAppState(self) == fg)) {
+            markMonitorReachedForeground(self);
+            return;
+        }
+        %orig(monitor, @[kTelegramBundleID], @[], @[], @[], NO, NO);
+        if (fg >= 0 && rawMonitorAppState(self) == fg) {
+            markMonitorReachedForeground(self);
+        }
+        return;
+    }
+    %orig;
+}
+
+%end
+
+%hook FigCaptureDisplayLayoutMonitor
+
+- (BOOL)isOnLockScreen {
+    if (isTgKeepEnabled() && isTgVideoActive()) {
+        recordMsHit();
+        return NO;
+    }
+    return %orig;
+}
+
+- (BOOL)isOnHomeScreen {
+    if (isTgKeepEnabled() && isTgVideoActive()) {
+        recordMsHit();
+        return NO;
+    }
+    return %orig;
+}
+
+%end
+
+%end
+
+#pragma mark - Telegram App Hooks (Scoped to Active AVCaptureSession)
+
+static void updateTelegramVideoActiveState(BOOL active) {
+    tgkWriteState("com.tgkeepcam.tweak.tg", &gTokTgPid, (uint64_t)getpid());
+    tgkWriteState("com.tgkeepcam.tg.video_active", &gTokTgVideoActive, active ? 1ULL : 0ULL);
+    tgkWriteState("com.tgkeepcam.tg.heartbeat", &gTokTgHeartbeat, active ? (uint64_t)time(NULL) : 0ULL);
+
+    CFNotificationCenterRef center = CFNotificationCenterGetDarwinNotifyCenter();
+    CFNotificationCenterPostNotification(
+        center,
+        active ? CFSTR("com.tgkeepcam.call.active") : CFSTR("com.tgkeepcam.call.ended"),
+        NULL,
+        NULL,
+        true
+    );
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (active) {
+            if (!gTgHeartbeatTimer) {
+                gTgHeartbeatTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+                dispatch_source_set_timer(
+                    gTgHeartbeatTimer,
+                    dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)),
+                    (uint64_t)(15 * NSEC_PER_SEC),
+                    2 * NSEC_PER_SEC
+                );
+                dispatch_source_set_event_handler(gTgHeartbeatTimer, ^{
+                    if (hasActiveCaptureSession()) {
+                        tgkWriteState("com.tgkeepcam.tweak.tg", &gTokTgPid, (uint64_t)getpid());
+                        tgkWriteState("com.tgkeepcam.tg.video_active", &gTokTgVideoActive, 1ULL);
+                        tgkWriteState("com.tgkeepcam.tg.heartbeat", &gTokTgHeartbeat, (uint64_t)time(NULL));
+                    } else if (gTgHeartbeatTimer) {
+                        dispatch_source_cancel(gTgHeartbeatTimer);
+                        gTgHeartbeatTimer = nil;
+                    }
+                });
+                dispatch_resume(gTgHeartbeatTimer);
+            }
+        } else if (gTgHeartbeatTimer) {
+            dispatch_source_cancel(gTgHeartbeatTimer);
+            gTgHeartbeatTimer = nil;
+        }
+    });
+}
+
+static IMP findOriginalImpForMethod(Class startClass, SEL sel, IMP replacementImp) {
+    Class cls = startClass;
+    while (cls) {
+        Method m = class_getInstanceMethod(cls, sel);
+        if (!m) break;
+        @synchronized (gSwizzleLock) {
+            NSValue *origVal = gOrigMethodImps[[NSValue valueWithPointer:(const void *)m]];
+            if (origVal) {
+                return (IMP)[origVal pointerValue];
+            }
+        }
+        cls = class_getSuperclass(cls);
+    }
+    return NULL;
+}
+
+static void tgk_swizzledAppLifecycle(id self, SEL _cmd, id arg1) {
+    if (isTgKeepEnabled() && hasActiveCaptureSession()) {
+        recordBlockedEvent(NSStringFromSelector(_cmd));
+        return;
+    }
+    IMP orig = findOriginalImpForMethod([self class], _cmd, (IMP)tgk_swizzledAppLifecycle);
+    if (orig) {
+        ((void (*)(id, SEL, id))orig)(self, _cmd, arg1);
+    }
+}
+
+static void swizzleLifecycleMethodIfPresent(Class cls, SEL sel) {
+    if (!cls) return;
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return;
+    @synchronized (gSwizzleLock) {
+        if (method_getImplementation(m) == (IMP)tgk_swizzledAppLifecycle) {
+            return;
+        }
+        NSValue *key = [NSValue valueWithPointer:(const void *)m];
+        if (!gOrigMethodImps[key]) {
+            IMP orig = method_setImplementation(m, (IMP)tgk_swizzledAppLifecycle);
+            gOrigMethodImps[key] = [NSValue valueWithPointer:(const void *)orig];
+            NSLog(@"[TGKeepCamTweak] Swizzled %@ -%@", NSStringFromClass(cls), NSStringFromSelector(sel));
+        }
+    }
+}
+
+static void swizzleAppDelegateClass(Class cls) {
+    swizzleLifecycleMethodIfPresent(cls, @selector(applicationWillResignActive:));
+    swizzleLifecycleMethodIfPresent(cls, @selector(applicationDidEnterBackground:));
+}
+
+static void swizzleSceneDelegateClass(Class cls) {
+    swizzleLifecycleMethodIfPresent(cls, @selector(sceneWillResignActive:));
+    swizzleLifecycleMethodIfPresent(cls, @selector(sceneDidEnterBackground:));
+}
+
+static BOOL shouldBlockNotificationName(NSString *name) {
+    if (!name || !gIsTelegram) return NO;
+    if (!isTgKeepEnabled() || !hasActiveCaptureSession()) return NO;
+    if ([name isEqualToString:UIApplicationWillResignActiveNotification] ||
+        [name isEqualToString:UIApplicationDidEnterBackgroundNotification] ||
+        [name isEqualToString:AVCaptureSessionWasInterruptedNotification] ||
+        [name isEqualToString:UIApplicationProtectedDataWillBecomeUnavailable]) {
+        return YES;
+    }
+    if (@available(iOS 13.0, *)) {
+        if ([name isEqualToString:UISceneWillDeactivateNotification] ||
+            [name isEqualToString:UISceneDidEnterBackgroundNotification]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+%group TelegramHooks
+
+%hook AVCaptureSession
+
+- (void)startRunning {
+    NSUInteger countAfter = 0;
+    @synchronized (gCaptureLock) {
+        [gActiveCaptureSessions addObject:self];
+        countAfter = gActiveCaptureSessions.allObjects.count;
+    }
+    updateVideoActiveState(YES);
+    NSLog(@"[TGKeepCamTweak] AVCaptureSession startRunning sessions=%lu", (unsigned long)countAfter);
+    %orig;
+}
+
+- (void)stopRunning {
+    %orig;
+    NSUInteger remaining = 0;
+    @synchronized (gCaptureLock) {
+        [gActiveCaptureSessions removeObject:self];
+        remaining = gActiveCaptureSessions.allObjects.count;
+    }
+    if (remaining == 0) {
+        updateVideoActiveState(NO);
+    }
+    NSLog(@"[TGKeepCamTweak] AVCaptureSession stopRunning remaining=%lu", (unsigned long)remaining);
+}
+
+- (void)_handleNotification:(NSNotification *)note {
+    if (isTgKeepEnabled() && hasActiveCaptureSession() && note && [note.name containsString:@"Interrupted"]) {
+        recordBlockedEvent(note.name);
+        return;
+    }
+    %orig;
+}
+
+%end
+
+%hook RTCCameraVideoCapturer
+
+- (void)handleCaptureSessionInterrupted:(id)note {
+    if (isTgKeepEnabled() && hasActiveCaptureSession()) {
+        recordBlockedEvent(@"RTCCameraVideoCapturerInterrupted");
+        return;
+    }
+    %orig;
+}
+
+%end
+
+%hook UIApplication
+
+- (UIApplicationState)applicationState {
+    if (isTgKeepEnabled() && hasActiveCaptureSession()) {
+        return UIApplicationStateActive;
+    }
+    return %orig;
+}
+
+- (void)setDelegate:(id<UIApplicationDelegate>)delegate {
+    if (delegate) {
+        swizzleAppDelegateClass([delegate class]);
+    }
+    %orig;
+}
+
+%end
+
+%hook UIScene
+
+- (UISceneActivationState)activationState {
+    if (isTgKeepEnabled() && hasActiveCaptureSession()) {
+        return UISceneActivationStateForegroundActive;
+    }
+    return %orig;
+}
+
+- (void)setDelegate:(id<UISceneDelegate>)delegate {
+    if (delegate) {
+        swizzleSceneDelegateClass([delegate class]);
+    }
+    %orig;
+}
+
+%end
+
+%hook NSNotificationCenter
+
+- (void)postNotification:(NSNotification *)notification {
+    if (notification && shouldBlockNotificationName(notification.name)) {
+        recordBlockedEvent(notification.name);
+        return;
+    }
+    %orig;
+}
+
+- (void)postNotificationName:(NSNotificationName)aName object:(id)anObject {
+    if (shouldBlockNotificationName(aName)) {
+        recordBlockedEvent(aName);
+        return;
+    }
+    %orig;
+}
+
+- (void)postNotificationName:(NSNotificationName)aName object:(id)anObject userInfo:(NSDictionary *)aUserInfo {
+    if (shouldBlockNotificationName(aName)) {
+        recordBlockedEvent(aName);
+        return;
+    }
+    %orig;
+}
+
+%end
+
+%end
+
+#pragma mark - Darwin Notification Handlers & Constructor
+
+static void handleDarwinNotification(
+    CFNotificationCenterRef center,
+    void *observer,
+    CFStringRef name,
+    const void *object,
+    CFDictionaryRef userInfo
+) {
+    NSString *eventName = (__bridge NSString *)name;
+    if ([eventName isEqualToString:@"com.tgkeepcam.ping"]) {
+        if (gIsSpringBoard) {
+            gSbPingCount++;
+            tgkWriteState("com.tgkeepcam.tweak.sb", &gTokSbPid, (uint64_t)getpid());
+            tgkWriteState("com.tgkeepcam.sb.ping", &gTokSbPing, gSbPingCount);
+        } else if (gIsMediaserverd) {
+            gMsPingCount++;
+            tgkWriteState("com.tgkeepcam.tweak.ms", &gTokMsPid, (uint64_t)getpid());
+            tgkWriteState("com.tgkeepcam.ms.ping", &gTokMsPing, gMsPingCount);
+        } else if (gIsTelegram) {
+            gTgPingCount++;
+            tgkWriteState("com.tgkeepcam.tweak.tg", &gTokTgPid, (uint64_t)getpid());
+            tgkWriteState("com.tgkeepcam.tg.ping", &gTokTgPing, gTgPingCount);
+        }
+        return;
+    }
+
+    if (gIsSpringBoard) {
+        if ([eventName isEqualToString:@"com.tgkeepcam.config.changed"]) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                BOOL enabled = isTgKeepEnabled();
+                savePersistedEnabledPref(enabled);
+                NSLog(@"[TGKeepCamTweak] Config synced in SpringBoard: enabled=%d", enabled ? 1 : 0);
+                if (enabled && isTgVideoActive()) {
+                    ensureStandbyAssertion();
+                } else {
+                    invalidateStandbyAssertion();
+                }
+            });
+        } else if ([eventName isEqualToString:@"com.tgkeepcam.call.active"]) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (isTgKeepEnabled() && isTgVideoActive()) {
+                    ensureStandbyAssertion();
+                }
+            });
+        } else if ([eventName isEqualToString:@"com.tgkeepcam.call.ended"]) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                invalidateStandbyAssertion();
+            });
+        }
+    }
+}
+
+%ctor {
+    NSString *bundleID = [[NSBundle mainBundle] bundleIdentifier];
+    NSString *procName = [[NSProcessInfo processInfo] processName];
+    NSLog(@"[TGKeepCamTweak] ctor proc=%@ bundle=%@ pid=%d", procName, bundleID, (int)getpid());
+
+    CFNotificationCenterRef center = CFNotificationCenterGetDarwinNotifyCenter();
+    CFNotificationCenterAddObserver(center, NULL, handleDarwinNotification, CFSTR("com.tgkeepcam.ping"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+
+    if ([procName isEqualToString:@"SpringBoard"] || [bundleID isEqualToString:@"com.apple.springboard"]) {
+        gIsSpringBoard = YES;
+        BOOL persisted = loadPersistedEnabledPref();
+        tgkWriteState("com.tgkeepcam.enabled", &gTokEnabled, persisted ? 1ULL : 2ULL);
+        tgkWriteState("com.tgkeepcam.tweak.sb", &gTokSbPid, (uint64_t)getpid());
+        gSbPingCount = 1;
+        tgkWriteState("com.tgkeepcam.sb.ping", &gTokSbPing, gSbPingCount);
+
+        CFNotificationCenterAddObserver(center, NULL, handleDarwinNotification, CFSTR("com.tgkeepcam.config.changed"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+        CFNotificationCenterAddObserver(center, NULL, handleDarwinNotification, CFSTR("com.tgkeepcam.call.active"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+        CFNotificationCenterAddObserver(center, NULL, handleDarwinNotification, CFSTR("com.tgkeepcam.call.ended"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+
+        startSpringBoardWatchdog();
+        %init(SpringBoardHooks);
+    } else if ([procName isEqualToString:@"mediaserverd"] || [procName isEqualToString:@"cameracaptured"]) {
+        gIsMediaserverd = YES;
+        dlopen("/System/Library/PrivateFrameworks/CMCapture.framework/CMCapture", RTLD_LAZY);
+        dlopen("/System/Library/PrivateFrameworks/Celestial.framework/Celestial", RTLD_LAZY);
+        tgkWriteState("com.tgkeepcam.tweak.ms", &gTokMsPid, (uint64_t)getpid());
+        gMsPingCount = 1;
+        tgkWriteState("com.tgkeepcam.ms.ping", &gTokMsPing, gMsPingCount);
+        %init(MediaserverdHooks);
+    } else if ([bundleID isEqualToString:kTelegramBundleID] || [procName isEqualToString:@"Telegram"]) {
+        gIsTelegram = YES;
+        gCaptureLock = [[NSObject alloc] init];
+        gActiveCaptureSessions = [NSHashTable weakObjectsHashTable];
+        gSwizzleLock = [[NSObject alloc] init];
+        gOrigMethodImps = [NSMutableDictionary dictionary];
+
+        tgkWriteState("com.tgkeepcam.tweak.tg", &gTokTgPid, (uint64_t)getpid());
+        tgkWriteState("com.tgkeepcam.tg.video_active", &gTokTgVideoActive, 0);
+        tgkWriteState("com.tgkeepcam.tg.heartbeat", &gTokTgHeartbeat, 0);
+        tgkWriteState("com.tgkeepcam.tg.blocked_events", &gTokTgBlocked, 0);
+        gTgPingCount = 1;
+        tgkWriteState("com.tgkeepcam.tg.ping", &gTokTgPing, gTgPingCount);
+
+        [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification * _Nonnull note) {
+            id<UIApplicationDelegate> del = [UIApplication sharedApplication].delegate;
+            if (del) {
+                swizzleAppDelegateClass([del class]);
+            }
+            if (@available(iOS 13.0, *)) {
+                for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+                    if (scene.delegate) {
+                        swizzleSceneDelegateClass([scene.delegate class]);
+                    }
+                }
+            }
+        }];
+        %init(TelegramHooks);
+    }
+}

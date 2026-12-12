@@ -1,0 +1,146 @@
+name: Build TGKeepCam App & Rootless Tweak
+
+permissions:
+  contents: write
+
+on:
+  push:
+    branches: [ "main", "master" ]
+    paths:
+      - "tgkeepcam/**"
+      - ".github/workflows/build-tgkeepcam.yml"
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    name: Build TGKeepCam.ipa (TrollStore)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen and ldid
+        run: brew install xcodegen ldid
+
+      - name: Generate Xcode Project
+        run: |
+          cd tgkeepcam/ios-app
+          xcodegen generate
+
+      - name: Build Unsigned Release App (iOS 15.0 arm64)
+        run: |
+          set -o pipefail
+          cd tgkeepcam/ios-app
+          set +e
+          xcodebuild build \
+            -project TGKeepCam.xcodeproj \
+            -scheme TGKeepCam \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee build.log
+          RC=$?
+          set -e
+          if [ $RC -ne 0 ]; then
+            grep -E "error:|fatal error:|xcodebuild: error" build.log | head -n 20 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit $RC
+          fi
+
+      - name: Package IPA & Apply TrollStore Entitlements via ldid
+        run: |
+          cd tgkeepcam/ios-app
+          APP_PATH="build/Build/Products/Release-iphoneos/TGKeepCam.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "Error: TGKeepCam.app not found at $APP_PATH"
+            exit 1
+          fi
+
+          rm -rf Payload TGKeepCam.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+
+          ldid -SConfig/Entitlements.plist "Payload/TGKeepCam.app/TGKeepCam"
+
+          zip -9r TGKeepCam.ipa Payload
+          rm -rf Payload
+
+      - name: Upload TGKeepCam.ipa Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TGKeepCam-IPA
+          path: tgkeepcam/ios-app/TGKeepCam.ipa
+
+  build-tweak:
+    name: Build TGKeepCamTweak Rootless DEB
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install Theos & Dependencies
+        run: |
+          brew install ldid dpkg xz
+          git clone --depth 1 --recursive https://github.com/theos/theos.git "$HOME/theos"
+          rm -rf "$HOME/theos/sdks"
+          git clone --depth 1 https://github.com/theos/sdks.git "$HOME/theos/sdks"
+
+      - name: Compile Rootless Package (arm64)
+        run: |
+          set -o pipefail
+          export THEOS="$HOME/theos"
+          cd tgkeepcam/ios-tweak
+          make clean
+          set +e
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless 2>&1 | tee tweak_build.log
+          RC=$?
+          set -e
+          if [ $RC -ne 0 ]; then
+            grep -E "error:|fatal error:|Logos" tweak_build.log | head -n 20 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit $RC
+          fi
+
+      - name: Upload Rootless .deb Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TGKeepCamTweak-Rootless-DEB
+          path: tgkeepcam/ios-tweak/packages/*.deb
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish TGKeepCam Release
+    runs-on: ubuntu-latest
+    needs: [build-ipa, build-tweak]
+
+    steps:
+      - name: Download Built Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: Prepare Release Assets
+        run: |
+          mkdir -p release_assets
+          cp dist/TGKeepCam-IPA/TGKeepCam.ipa release_assets/TGKeepCam.ipa
+          DEB_FILE=$(find dist/TGKeepCamTweak-Rootless-DEB -name "*.deb" | head -n1)
+          cp "$DEB_FILE" release_assets/TGKeepCamTweak.deb
+          ls -lh release_assets
+
+      - name: Publish GitHub Release (tgkeepcam-latest)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete tgkeepcam-latest -y --repo "${{ github.repository }}" --cleanup-tag 2>/dev/null || true
+          gh release create tgkeepcam-latest release_assets/TGKeepCam.ipa release_assets/TGKeepCamTweak.deb \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --title "TGKeepCam Latest Build" \
+            --notes "Standalone TGKeepCam control app (TrollStore) & Rootless tweak for Telegram background video calls."

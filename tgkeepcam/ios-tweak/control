@@ -1,0 +1,9 @@
+Package: com.tgkeepcam.tweak
+Name: TGKeepCam Background Video
+Version: 1.0.0
+Architecture: iphoneos-arm64
+Description: Rootless jailbreak helper to keep Telegram video calls active when screen is locked or app is backgrounded, with live health status for TGKeepCam app.
+Maintainer: TGKeepCam
+Author: TGKeepCam
+Section: Tweaks
+Depends: mobilesubstrate | ellekit
