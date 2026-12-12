@@ -10,6 +10,7 @@ struct TweakHealthSnapshot {
     let tgAlive: Bool
     let tgInstalled: Bool
     let tgVideoActive: Bool
+    let keeperActive: Bool
     let assertionActive: Bool
     let blackoutActive: Bool
     let sbPid: Int32
@@ -103,6 +104,7 @@ final class TweakBridge {
 
             let msHits = self.readDarwinState(name: "com.tgkeepcam.ms.hits")
             let blockedEvents = self.readDarwinState(name: "com.tgkeepcam.tg.blocked_events")
+            let keeperActive = tgAlive && (self.readDarwinState(name: "com.tgkeepcam.tg.keeper_active") == 1)
             let assertionActive = sbAlive && (self.readDarwinState(name: "com.tgkeepcam.sb.assertion_active") == 1)
             let wakeCount = self.readDarwinState(name: "com.tgkeepcam.sb.wake_count")
             let blackoutActive = sbAlive && (self.readDarwinState(name: "com.tgkeepcam.sb.blackout_active") == 1)
@@ -129,6 +131,7 @@ final class TweakBridge {
                 tgAlive: tgAlive,
                 tgInstalled: tgInstalled,
                 tgVideoActive: tgVideoActive,
+                keeperActive: keeperActive,
                 assertionActive: assertionActive,
                 blackoutActive: blackoutActive,
                 sbPid: sbPid,

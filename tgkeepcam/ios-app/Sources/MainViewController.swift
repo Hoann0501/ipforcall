@@ -461,7 +461,8 @@ final class MainViewController: UIViewController {
             tgRow.configure(dotColor: red, statusText: "Chưa phát hiện app Telegram")
         } else if s.tgAlive {
             let wakeTxt = s.wakeCount > 0 ? " · đánh thức \(s.wakeCount) lần" : ""
-            tgRow.configure(dotColor: green, statusText: "Đang chạy & đã nạp (PID \(s.tgPid)\(wakeTxt))")
+            let netTxt = s.keeperActive ? "BẬT" : "Tắt"
+            tgRow.configure(dotColor: green, statusText: "Đang chạy (PID \(s.tgPid) · Giữ mạng nền: \(netTxt)\(wakeTxt))")
         } else if s.isFullyArmed && s.autoWakeEnabled {
             tgRow.configure(dotColor: amber, statusText: "Chưa chạy — đang chờ tự đánh thức (hoặc bấm Đánh thức Tele)")
         } else if s.isTweakLoaded {

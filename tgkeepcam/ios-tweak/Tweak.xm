@@ -112,6 +112,12 @@ typedef id (^TGKSceneTransitionBlock)(id);
 
 @interface CXProvider : NSObject
 - (void)reportNewIncomingCallWithUUID:(NSUUID *)UUID update:(id)update completion:(void (^)(NSError *error))completion;
+- (void)reportCallWithUUID:(NSUUID *)UUID endedAtDate:(NSDate *)dateEnded reason:(NSInteger)endedReason;
+@end
+
+@interface CXEndCallAction : NSObject
+- (void)fulfill;
+- (void)fulfillWithDateEnded:(NSDate *)dateEnded;
 @end
 
 @interface SBLockScreenManager : NSObject
@@ -145,6 +151,7 @@ static int gTokMsHits = NOTIFY_TOKEN_INVALID;
 static int gTokTgVideoActive = NOTIFY_TOKEN_INVALID;
 static int gTokTgHeartbeat = NOTIFY_TOKEN_INVALID;
 static int gTokTgBlocked = NOTIFY_TOKEN_INVALID;
+static int gTokTgKeeperActive = NOTIFY_TOKEN_INVALID;
 static int gTokSbAssertionActive = NOTIFY_TOKEN_INVALID;
 static int gTokSbWakeCount = NOTIFY_TOKEN_INVALID;
 static int gTokSbBlackoutActive = NOTIFY_TOKEN_INVALID;
@@ -173,12 +180,18 @@ static BOOL gTgkBlackoutActive = NO;
 static BOOL gUserManuallyWokeForCurrentCall = NO;
 static BOOL gNeedsBrightnessRestoreOnWake = NO;
 static BOOL gSimulatingPostCallLock = NO;
+static BOOL gSbVideoCallActive = NO;
 static uint64_t gCallGen = 0;
 static dispatch_source_t gTgkBlackoutKeepaliveTimer = nil;
 
 static NSHashTable<AVCaptureSession *> *gActiveCaptureSessions = nil;
 static id gCaptureLock = nil;
 static dispatch_source_t gTgHeartbeatTimer = nil;
+static dispatch_source_t gTgIdleNudgeTimer = nil;
+static BOOL gHasActiveCallKitCall = NO;
+static BOOL gPostingSyntheticActive = NO;
+static id gKeeperLock = nil;
+static AVAudioPlayer *gSilentKeeperPlayer = nil;
 
 static id gSwizzleLock = nil;
 static NSMutableDictionary<NSValue *, NSValue *> *gOrigMethodImps = nil;
@@ -398,7 +411,7 @@ static void restoreTgkBacklight(BOOL userInitiated) {
 }
 
 static void lockDeviceAndKeepScreenOffAfterCall(void) {
-    if (isTgVideoActive()) {
+    if (gSbVideoCallActive || isTgVideoActive()) {
         return;
     }
     Class blCls = NSClassFromString(@"SBBacklightController");
@@ -467,9 +480,9 @@ static void startTgkBlackoutKeepaliveTimer(void) {
         1 * NSEC_PER_SEC
     );
     dispatch_source_set_event_handler(gTgkBlackoutKeepaliveTimer, ^{
-        if (gTgkBlackoutActive && isTgKeepEnabled() && isAutoScreenOffEnabled() && isTgVideoActive() && !gUserManuallyWokeForCurrentCall) {
+        if (gTgkBlackoutActive && isTgKeepEnabled() && isAutoScreenOffEnabled() && (gSbVideoCallActive || isTgVideoActive()) && !gUserManuallyWokeForCurrentCall) {
             applyTgkBacklight(0.0f);
-        } else if (!isTgVideoActive()) {
+        } else if (!gSbVideoCallActive && !isTgVideoActive()) {
             handlePostCallBlackoutCleanup();
         } else {
             restoreTgkBacklight(NO);
@@ -487,7 +500,7 @@ static void scheduleAutoBlackoutForCall(void) {
         return;
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (gen == gCallGen && isTgKeepEnabled() && isAutoScreenOffEnabled() && isTgVideoActive() && !gUserManuallyWokeForCurrentCall) {
+        if (gen == gCallGen && isTgKeepEnabled() && isAutoScreenOffEnabled() && (gSbVideoCallActive || isTgVideoActive()) && !gUserManuallyWokeForCurrentCall) {
             gTgkBlackoutActive = YES;
             tgkWriteState("com.tgkeepcam.sb.blackout_active", &gTokSbBlackoutActive, 1);
             applyTgkBacklight(0.0f);
@@ -772,8 +785,12 @@ static void startSpringBoardWatchdog(void) {
         } else {
             invalidateStandbyAssertion();
         }
+        if (gSbVideoCallActive && !isTgVideoActive()) {
+            gSbVideoCallActive = NO;
+            handlePostCallBlackoutCleanup();
+        }
         if (gTgkBlackoutActive) {
-            if (!isTgVideoActive()) {
+            if (!gSbVideoCallActive && !isTgVideoActive()) {
                 handlePostCallBlackoutCleanup();
             } else if (!isTgKeepEnabled() || !isAutoScreenOffEnabled()) {
                 gNeedsBrightnessRestoreOnWake = NO;
@@ -1234,8 +1251,146 @@ static void swizzleSceneDelegateClass(Class cls) {
     swizzleLifecycleMethodIfPresent(cls, @selector(sceneDidEnterBackground:));
 }
 
+static NSData *makeSilentWavData48k(void) {
+    static NSData *cached = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        uint32_t sampleRate = 48000;
+        uint16_t channels = 1;
+        uint16_t bitsPerSample = 16;
+        uint32_t dataSize = sampleRate * channels * (bitsPerSample / 8);
+        uint32_t chunkSize = 36 + dataSize;
+        uint32_t byteRate = sampleRate * channels * (bitsPerSample / 8);
+        uint16_t blockAlign = channels * (bitsPerSample / 8);
+
+        NSMutableData *buf = [NSMutableData dataWithCapacity:44 + dataSize];
+        void (^appendU32)(uint32_t) = ^(uint32_t v) {
+            uint32_t le = OSSwapHostToLittleInt32(v);
+            [buf appendBytes:&le length:4];
+        };
+        void (^appendU16)(uint16_t) = ^(uint16_t v) {
+            uint16_t le = OSSwapHostToLittleInt16(v);
+            [buf appendBytes:&le length:2];
+        };
+        [buf appendBytes:"RIFF" length:4];
+        appendU32(chunkSize);
+        [buf appendBytes:"WAVE" length:4];
+        [buf appendBytes:"fmt " length:4];
+        appendU32(16);
+        appendU16(1);
+        appendU16(channels);
+        appendU32(sampleRate);
+        appendU32(byteRate);
+        appendU16(blockAlign);
+        appendU16(bitsPerSample);
+        [buf appendBytes:"data" length:4];
+        appendU32(dataSize);
+        [buf increaseLengthBy:dataSize];
+        cached = [buf copy];
+    });
+    return cached;
+}
+
+static void startTelegramSilentKeeper(void) {
+    if (!gIsTelegram || !gKeeperLock) return;
+    if (!isTgKeepEnabled() || !isAutoWakeEnabled() || hasActiveCaptureSession() || gHasActiveCallKitCall) {
+        return;
+    }
+    @synchronized (gKeeperLock) {
+        if (!isTgKeepEnabled() || !isAutoWakeEnabled() || hasActiveCaptureSession() || gHasActiveCallKitCall) {
+            return;
+        }
+        if (gSilentKeeperPlayer && gSilentKeeperPlayer.isPlaying) {
+            tgkWriteState("com.tgkeepcam.tg.keeper_active", &gTokTgKeeperActive, 1);
+            return;
+        }
+        AVAudioSession *av = [AVAudioSession sharedInstance];
+        NSError *catErr = nil;
+        NSError *actErr = nil;
+        [av setCategory:AVAudioSessionCategoryPlayback withOptions:AVAudioSessionCategoryOptionMixWithOthers error:&catErr];
+        [av setActive:YES error:&actErr];
+
+        if (!gSilentKeeperPlayer) {
+            NSData *wav = makeSilentWavData48k();
+            NSError *plyErr = nil;
+            AVAudioPlayer *p = [[AVAudioPlayer alloc] initWithData:wav fileTypeHint:AVFileTypeWAVE error:&plyErr];
+            if (!p) {
+                NSLog(@"[TGKeepCamTweak] Telegram SilentKeeper init error=%@", plyErr);
+                tgkWriteState("com.tgkeepcam.tg.keeper_active", &gTokTgKeeperActive, 0);
+                return;
+            }
+            p.numberOfLoops = -1;
+            p.volume = 0.0f;
+            [p prepareToPlay];
+            gSilentKeeperPlayer = p;
+        }
+        BOOL ok = [gSilentKeeperPlayer play];
+        tgkWriteState("com.tgkeepcam.tg.keeper_active", &gTokTgKeeperActive, ok ? 1ULL : 0ULL);
+        NSLog(@"[TGKeepCamTweak] Telegram SilentKeeper started=%d err=%@", ok ? 1 : 0, actErr ?: catErr);
+    }
+}
+
+static void stopTelegramSilentKeeper(void) {
+    if (!gIsTelegram || !gKeeperLock) return;
+    @synchronized (gKeeperLock) {
+        if (gSilentKeeperPlayer) {
+            [gSilentKeeperPlayer stop];
+            gSilentKeeperPlayer = nil;
+            NSLog(@"[TGKeepCamTweak] Telegram SilentKeeper stopped");
+        }
+        tgkWriteState("com.tgkeepcam.tg.keeper_active", &gTokTgKeeperActive, 0);
+    }
+}
+
+static void nudgeTelegramMTProtoActive(NSString *reason) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!gIsTelegram || !isTgKeepEnabled() || !isAutoWakeEnabled() || hasActiveCaptureSession() || gHasActiveCallKitCall) {
+            return;
+        }
+        gPostingSyntheticActive = YES;
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        UIApplication *app = [UIApplication sharedApplication];
+        [nc postNotificationName:UIApplicationWillEnterForegroundNotification object:app];
+        [nc postNotificationName:UIApplicationDidBecomeActiveNotification object:app];
+        gPostingSyntheticActive = NO;
+        NSLog(@"[TGKeepCamTweak] MTProto foreground nudge (%@)", reason ?: @"idle");
+    });
+}
+
+static void schedulePostCallRecoveryInTelegram(NSString *reason) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (hasActiveCaptureSession() || gHasActiveCallKitCall) {
+            return;
+        }
+        if (isTgKeepEnabled() && isAutoWakeEnabled()) {
+            startTelegramSilentKeeper();
+            nudgeTelegramMTProtoActive(reason);
+        }
+    });
+}
+
+static void startTelegramIdleNudgeTimer(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (gTgIdleNudgeTimer) return;
+        gTgIdleNudgeTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+        dispatch_source_set_timer(
+            gTgIdleNudgeTimer,
+            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_SEC)),
+            (uint64_t)(60 * NSEC_PER_SEC),
+            5 * NSEC_PER_SEC
+        );
+        dispatch_source_set_event_handler(gTgIdleNudgeTimer, ^{
+            if (isTgKeepEnabled() && isAutoWakeEnabled() && !hasActiveCaptureSession() && !gHasActiveCallKitCall) {
+                startTelegramSilentKeeper();
+                nudgeTelegramMTProtoActive(@"periodic");
+            }
+        });
+        dispatch_resume(gTgIdleNudgeTimer);
+    });
+}
+
 static BOOL shouldBlockNotificationName(NSString *name) {
-    if (!name || !gIsTelegram) return NO;
+    if (!name || !gIsTelegram || gPostingSyntheticActive) return NO;
     if (isTgKeepEnabled() && hasActiveCaptureSession() &&
         [name isEqualToString:AVCaptureSessionWasInterruptedNotification]) {
         return YES;
@@ -1260,6 +1415,7 @@ static BOOL shouldBlockNotificationName(NSString *name) {
 %hook AVCaptureSession
 
 - (void)startRunning {
+    stopTelegramSilentKeeper();
     NSUInteger countAfter = 0;
     @synchronized (gCaptureLock) {
         [gActiveCaptureSessions addObject:self];
@@ -1279,6 +1435,7 @@ static BOOL shouldBlockNotificationName(NSString *name) {
     }
     if (remaining == 0) {
         updateTelegramVideoActiveState(NO);
+        schedulePostCallRecoveryInTelegram(@"capture_stopped");
     }
     NSLog(@"[TGKeepCamTweak] AVCaptureSession stopRunning remaining=%lu", (unsigned long)remaining);
 }
@@ -1308,8 +1465,44 @@ static BOOL shouldBlockNotificationName(NSString *name) {
 %hook CXProvider
 
 - (void)reportNewIncomingCallWithUUID:(NSUUID *)UUID update:(id)update completion:(void (^)(NSError *error))completion {
+    gHasActiveCallKitCall = YES;
+    stopTelegramSilentKeeper();
     NSLog(@"[TGKeepCamTweak] CXProvider reportNewIncomingCall uuid=%@", UUID.UUIDString ?: @"nil");
     %orig;
+}
+
+- (void)reportCallWithUUID:(NSUUID *)UUID endedAtDate:(NSDate *)dateEnded reason:(NSInteger)endedReason {
+    NSLog(@"[TGKeepCamTweak] CXProvider reportCallEnded uuid=%@ reason=%ld", UUID.UUIDString ?: @"nil", (long)endedReason);
+    gHasActiveCallKitCall = NO;
+    %orig;
+    if (!hasActiveCaptureSession()) {
+        updateTelegramVideoActiveState(NO);
+    }
+    schedulePostCallRecoveryInTelegram(@"call_ended");
+}
+
+%end
+
+%hook CXEndCallAction
+
+- (void)fulfill {
+    NSLog(@"[TGKeepCamTweak] CXEndCallAction fulfill");
+    gHasActiveCallKitCall = NO;
+    %orig;
+    if (!hasActiveCaptureSession()) {
+        updateTelegramVideoActiveState(NO);
+    }
+    schedulePostCallRecoveryInTelegram(@"end_action");
+}
+
+- (void)fulfillWithDateEnded:(NSDate *)dateEnded {
+    NSLog(@"[TGKeepCamTweak] CXEndCallAction fulfillWithDateEnded");
+    gHasActiveCallKitCall = NO;
+    %orig;
+    if (!hasActiveCaptureSession()) {
+        updateTelegramVideoActiveState(NO);
+    }
+    schedulePostCallRecoveryInTelegram(@"end_action_dated");
 }
 
 %end
@@ -1434,19 +1627,34 @@ static void handleDarwinNotification(
             });
         } else if ([eventName isEqualToString:@"com.tgkeepcam.call.active"]) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (isTgKeepEnabled() && isTgVideoActive()) {
+                NSLog(@"[TGKeepCamTweak] SB recv call.active en=%d autoScr=%d vid=%d", isTgKeepEnabled() ? 1 : 0, isAutoScreenOffEnabled() ? 1 : 0, isTgVideoActive() ? 1 : 0);
+                gSbVideoCallActive = YES;
+                if (isTgKeepEnabled()) {
                     ensureStandbyAssertion();
                     scheduleAutoBlackoutForCall();
                 }
             });
         } else if ([eventName isEqualToString:@"com.tgkeepcam.call.ended"]) {
             dispatch_async(dispatch_get_main_queue(), ^{
+                NSLog(@"[TGKeepCamTweak] SB recv call.ended blackout=%d manualWake=%d", gTgkBlackoutActive ? 1 : 0, gUserManuallyWokeForCurrentCall ? 1 : 0);
+                gSbVideoCallActive = NO;
                 gCallGen++;
                 handlePostCallBlackoutCleanup();
                 if (shouldHoldTelegramAssertion()) {
                     ensureStandbyAssertion();
                 } else {
                     invalidateStandbyAssertion();
+                }
+            });
+        }
+    } else if (gIsTelegram) {
+        if ([eventName isEqualToString:@"com.tgkeepcam.config.changed"]) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (isTgKeepEnabled() && isAutoWakeEnabled() && !hasActiveCaptureSession() && !gHasActiveCallKitCall) {
+                    startTelegramSilentKeeper();
+                    nudgeTelegramMTProtoActive(@"config_changed");
+                } else {
+                    stopTelegramSilentKeeper();
                 }
             });
         }
@@ -1499,13 +1707,28 @@ static void handleDarwinNotification(
         gActiveCaptureSessions = [NSHashTable weakObjectsHashTable];
         gSwizzleLock = [[NSObject alloc] init];
         gOrigMethodImps = [NSMutableDictionary dictionary];
+        gKeeperLock = [[NSObject alloc] init];
 
         tgkWriteState("com.tgkeepcam.tweak.tg", &gTokTgPid, (uint64_t)getpid());
         tgkWriteState("com.tgkeepcam.tg.video_active", &gTokTgVideoActive, 0);
         tgkWriteState("com.tgkeepcam.tg.heartbeat", &gTokTgHeartbeat, 0);
         tgkWriteState("com.tgkeepcam.tg.blocked_events", &gTokTgBlocked, 0);
+        tgkWriteState("com.tgkeepcam.tg.keeper_active", &gTokTgKeeperActive, 0);
         gTgPingCount = 1;
         tgkWriteState("com.tgkeepcam.tg.ping", &gTokTgPing, gTgPingCount);
+
+        CFNotificationCenterAddObserver(center, NULL, handleDarwinNotification, CFSTR("com.tgkeepcam.config.changed"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+
+        [[NSNotificationCenter defaultCenter] addObserverForName:AVAudioSessionInterruptionNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification * _Nonnull note) {
+            NSNumber *rawType = note.userInfo[AVAudioSessionInterruptionTypeKey];
+            if (rawType && rawType.unsignedIntegerValue == AVAudioSessionInterruptionTypeEnded) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    if (isTgKeepEnabled() && isAutoWakeEnabled() && !hasActiveCaptureSession() && !gHasActiveCallKitCall) {
+                        startTelegramSilentKeeper();
+                    }
+                });
+            }
+        }];
 
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification * _Nonnull note) {
             id<UIApplicationDelegate> del = [UIApplication sharedApplication].delegate;
@@ -1519,6 +1742,15 @@ static void handleDarwinNotification(
                     }
                 }
             }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (isTgKeepEnabled() && isAutoWakeEnabled()) {
+                    startTelegramSilentKeeper();
+                }
+            });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                nudgeTelegramMTProtoActive(@"launch");
+            });
+            startTelegramIdleNudgeTimer();
         }];
         %init(TelegramHooks);
     }
