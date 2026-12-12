@@ -860,7 +860,7 @@ static BOOL shouldBlockNotificationName(NSString *name) {
         [gActiveCaptureSessions addObject:self];
         countAfter = gActiveCaptureSessions.allObjects.count;
     }
-    updateVideoActiveState(YES);
+    updateTelegramVideoActiveState(YES);
     NSLog(@"[TGKeepCamTweak] AVCaptureSession startRunning sessions=%lu", (unsigned long)countAfter);
     %orig;
 }
@@ -873,7 +873,7 @@ static BOOL shouldBlockNotificationName(NSString *name) {
         remaining = gActiveCaptureSessions.allObjects.count;
     }
     if (remaining == 0) {
-        updateVideoActiveState(NO);
+        updateTelegramVideoActiveState(NO);
     }
     NSLog(@"[TGKeepCamTweak] AVCaptureSession stopRunning remaining=%lu", (unsigned long)remaining);
 }
