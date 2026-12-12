@@ -3,15 +3,20 @@ import UIKit
 
 struct TweakHealthSnapshot {
     let isEnabled: Bool
+    let autoWakeEnabled: Bool
+    let autoScreenOffEnabled: Bool
     let sbAlive: Bool
     let msAlive: Bool
     let tgAlive: Bool
     let tgInstalled: Bool
     let tgVideoActive: Bool
+    let assertionActive: Bool
+    let blackoutActive: Bool
     let sbPid: Int32
     let msPid: Int32
     let tgPid: Int32
     let msHits: UInt64
+    let wakeCount: UInt64
     let blockedEvents: UInt64
     let checkedAt: Date
 
@@ -28,25 +33,51 @@ final class TweakBridge {
     static let shared = TweakBridge()
 
     private static let enabledPrefKey = "tgkeepcam_enabled"
+    private static let autoWakePrefKey = "tgkeepcam_autowake"
+    private static let autoScreenOffPrefKey = "tgkeepcam_autoscreenoff"
 
     private init() {
-        UserDefaults.standard.register(defaults: [Self.enabledPrefKey: true])
+        UserDefaults.standard.register(defaults: [
+            Self.enabledPrefKey: true,
+            Self.autoWakePrefKey: true,
+            Self.autoScreenOffPrefKey: true
+        ])
     }
 
     var isEnabled: Bool {
-        get {
-            return UserDefaults.standard.bool(forKey: Self.enabledPrefKey)
-        }
+        get { UserDefaults.standard.bool(forKey: Self.enabledPrefKey) }
         set {
             UserDefaults.standard.set(newValue, forKey: Self.enabledPrefKey)
-            syncEnabledStateToTweak(newValue)
+            syncConfigToTweak()
         }
     }
 
-    func syncEnabledStateToTweak(_ enabled: Bool? = nil) {
-        let on = enabled ?? isEnabled
-        writeDarwinState(name: "com.tgkeepcam.enabled", value: on ? 1 : 2)
+    var autoWakeEnabled: Bool {
+        get { UserDefaults.standard.bool(forKey: Self.autoWakePrefKey) }
+        set {
+            UserDefaults.standard.set(newValue, forKey: Self.autoWakePrefKey)
+            syncConfigToTweak()
+        }
+    }
+
+    var autoScreenOffEnabled: Bool {
+        get { UserDefaults.standard.bool(forKey: Self.autoScreenOffPrefKey) }
+        set {
+            UserDefaults.standard.set(newValue, forKey: Self.autoScreenOffPrefKey)
+            syncConfigToTweak()
+        }
+    }
+
+    func syncConfigToTweak() {
+        writeDarwinState(name: "com.tgkeepcam.enabled", value: isEnabled ? 1 : 2)
+        writeDarwinState(name: "com.tgkeepcam.autowake", value: autoWakeEnabled ? 1 : 2)
+        writeDarwinState(name: "com.tgkeepcam.autoscreenoff", value: autoScreenOffEnabled ? 1 : 2)
         postDarwinNotification(name: "com.tgkeepcam.config.changed")
+    }
+
+    func triggerWakeNow() {
+        syncConfigToTweak()
+        postDarwinNotification(name: "com.tgkeepcam.wake_now")
     }
 
     func probeStatus(completion: @escaping (TweakHealthSnapshot) -> Void) {
@@ -72,6 +103,9 @@ final class TweakBridge {
 
             let msHits = self.readDarwinState(name: "com.tgkeepcam.ms.hits")
             let blockedEvents = self.readDarwinState(name: "com.tgkeepcam.tg.blocked_events")
+            let assertionActive = sbAlive && (self.readDarwinState(name: "com.tgkeepcam.sb.assertion_active") == 1)
+            let wakeCount = self.readDarwinState(name: "com.tgkeepcam.sb.wake_count")
+            let blackoutActive = sbAlive && (self.readDarwinState(name: "com.tgkeepcam.sb.blackout_active") == 1)
 
             let rawVideo = self.readDarwinState(name: "com.tgkeepcam.tg.video_active")
             let hb = self.readDarwinState(name: "com.tgkeepcam.tg.heartbeat")
@@ -88,15 +122,20 @@ final class TweakBridge {
 
             let snapshot = TweakHealthSnapshot(
                 isEnabled: self.isEnabled,
+                autoWakeEnabled: self.autoWakeEnabled,
+                autoScreenOffEnabled: self.autoScreenOffEnabled,
                 sbAlive: sbAlive,
                 msAlive: msAlive,
                 tgAlive: tgAlive,
                 tgInstalled: tgInstalled,
                 tgVideoActive: tgVideoActive,
+                assertionActive: assertionActive,
+                blackoutActive: blackoutActive,
                 sbPid: sbPid,
                 msPid: msPid,
                 tgPid: tgPid,
                 msHits: msHits,
+                wakeCount: wakeCount,
                 blockedEvents: blockedEvents,
                 checkedAt: Date()
             )

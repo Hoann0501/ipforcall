@@ -13,6 +13,7 @@
 static NSString *const kTGKPrefsPath = @"/var/mobile/Library/Preferences/com.tgkeepcam.prefs.plist";
 static NSString *const kTelegramBundleID = @"ph.telegra.Telegraph";
 
+typedef void (*TGKBacklightFn)(float factor, float duration);
 typedef void (^TGKSceneUpdateBlock)(id);
 typedef id (^TGKSceneTransitionBlock)(id);
 
@@ -71,6 +72,24 @@ typedef id (^TGKSceneTransitionBlock)(id);
 - (BOOL)isValid;
 @end
 
+@interface FBSOpenApplicationOptions : NSObject
++ (instancetype)optionsWithDictionary:(NSDictionary *)dictionary;
+@end
+
+@interface FBSOpenApplicationService : NSObject
++ (instancetype)serviceWithDefaultShellEndpoint;
+- (void)openApplication:(NSString *)bundleID withOptions:(id)options completion:(void (^)(id process, NSError *error))completion;
+@end
+
+@interface RBSLaunchContext : NSObject
++ (instancetype)contextWithIdentity:(id)identity;
+@end
+
+@interface RBSLaunchRequest : NSObject
+- (instancetype)initWithContext:(id)context;
+- (BOOL)execute:(NSError **)error;
+@end
+
 @interface FigCaptureClientSessionMonitor : NSObject
 + (int)_applicationStateForBKSApplicationState:(unsigned int)state clientType:(int)clientType;
 + (int)_applicationStateForBKSApplicationState:(unsigned int)state clientType:(int)clientType applicationID:(id)appID;
@@ -93,6 +112,8 @@ typedef id (^TGKSceneTransitionBlock)(id);
 
 static os_unfair_lock gNotifyLock = OS_UNFAIR_LOCK_INIT;
 static int gTokEnabled = NOTIFY_TOKEN_INVALID;
+static int gTokAutoWake = NOTIFY_TOKEN_INVALID;
+static int gTokAutoScreenOff = NOTIFY_TOKEN_INVALID;
 static int gTokSbPid = NOTIFY_TOKEN_INVALID;
 static int gTokMsPid = NOTIFY_TOKEN_INVALID;
 static int gTokTgPid = NOTIFY_TOKEN_INVALID;
@@ -103,6 +124,9 @@ static int gTokMsHits = NOTIFY_TOKEN_INVALID;
 static int gTokTgVideoActive = NOTIFY_TOKEN_INVALID;
 static int gTokTgHeartbeat = NOTIFY_TOKEN_INVALID;
 static int gTokTgBlocked = NOTIFY_TOKEN_INVALID;
+static int gTokSbAssertionActive = NOTIFY_TOKEN_INVALID;
+static int gTokSbWakeCount = NOTIFY_TOKEN_INVALID;
+static int gTokSbBlackoutActive = NOTIFY_TOKEN_INVALID;
 
 static BOOL gIsSpringBoard = NO;
 static BOOL gIsMediaserverd = NO;
@@ -113,11 +137,21 @@ static uint64_t gMsPingCount = 0;
 static uint64_t gTgPingCount = 0;
 static uint64_t gMsHitCount = 0;
 static uint64_t gBlockedCount = 0;
+static uint64_t gSbWakeCount = 0;
+static NSTimeInterval gLastWakeAttemptTime = 0;
+static BOOL gWakeInFlight = NO;
 
 static BKSProcessAssertion *gStandbyAssertion = nil;
 static id gRbsAssertion = nil;
 static pid_t gRbsTargetPid = 0;
 static dispatch_source_t gSbWatchdogTimer = nil;
+
+static id gTgkBrightnessClient = nil;
+static TGKBacklightFn gTgkSetBacklightFn = NULL;
+static BOOL gTgkBlackoutActive = NO;
+static BOOL gUserManuallyWokeForCurrentCall = NO;
+static uint64_t gCallGen = 0;
+static dispatch_source_t gTgkBlackoutKeepaliveTimer = nil;
 
 static NSHashTable<AVCaptureSession *> *gActiveCaptureSessions = nil;
 static id gCaptureLock = nil;
@@ -155,6 +189,16 @@ static void tgkWriteState(const char *name, int *tokenPtr, uint64_t val) {
 static BOOL isTgKeepEnabled(void) {
     uint64_t val = tgkReadState("com.tgkeepcam.enabled", &gTokEnabled);
     // 0 = unset (default ON), 1 = enabled, 2 = explicitly disabled
+    return val != 2;
+}
+
+static BOOL isAutoWakeEnabled(void) {
+    uint64_t val = tgkReadState("com.tgkeepcam.autowake", &gTokAutoWake);
+    return val != 2;
+}
+
+static BOOL isAutoScreenOffEnabled(void) {
+    uint64_t val = tgkReadState("com.tgkeepcam.autoscreenoff", &gTokAutoScreenOff);
     return val != 2;
 }
 
@@ -230,22 +274,123 @@ static void recordMsHit(void) {
     os_unfair_lock_unlock(&gNotifyLock);
 }
 
-#pragma mark - SpringBoard Standby Assertions & Scene Hooks
+#pragma mark - SpringBoard Standby Assertions, Auto-Wake, Blackout & Scene Hooks
 
-static BOOL loadPersistedEnabledPref(void) {
+static void loadPersistedPrefs(BOOL *outEnabled, BOOL *outAutoWake, BOOL *outAutoScreenOff) {
+    BOOL en = YES;
+    BOOL wake = YES;
+    BOOL scr = YES;
     NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:kTGKPrefsPath];
     if ([dict isKindOfClass:[NSDictionary class]]) {
-        id val = dict[@"enabled"];
-        if ([val respondsToSelector:@selector(boolValue)]) {
-            return [val boolValue];
-        }
+        id vEn = dict[@"enabled"];
+        if ([vEn respondsToSelector:@selector(boolValue)]) en = [vEn boolValue];
+        id vWake = dict[@"autoWake"];
+        if ([vWake respondsToSelector:@selector(boolValue)]) wake = [vWake boolValue];
+        id vScr = dict[@"autoScreenOff"];
+        if ([vScr respondsToSelector:@selector(boolValue)]) scr = [vScr boolValue];
     }
-    return YES;
+    if (outEnabled) *outEnabled = en;
+    if (outAutoWake) *outAutoWake = wake;
+    if (outAutoScreenOff) *outAutoScreenOff = scr;
 }
 
-static void savePersistedEnabledPref(BOOL enabled) {
-    NSDictionary *dict = @{ @"enabled": @(enabled) };
+static void savePersistedPrefs(BOOL enabled, BOOL autoWake, BOOL autoScreenOff) {
+    NSDictionary *dict = @{
+        @"enabled": @(enabled),
+        @"autoWake": @(autoWake),
+        @"autoScreenOff": @(autoScreenOff)
+    };
     [dict writeToFile:kTGKPrefsPath atomically:YES];
+}
+
+static BOOL shouldHoldTelegramAssertion(void) {
+    return isTgKeepEnabled() && (isAutoWakeEnabled() || isTgVideoActive());
+}
+
+static void ensureTgkBacklightFrameworks(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        if (dlopen("/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness", RTLD_NOW)) {
+            Class cls = NSClassFromString(@"BrightnessSystemClient");
+            if (cls) {
+                gTgkBrightnessClient = [[cls alloc] init];
+            }
+        }
+        void *bks = dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices", RTLD_NOW);
+        if (bks) {
+            gTgkSetBacklightFn = (TGKBacklightFn)dlsym(bks, "BKSHIDServicesSetBacklightFactorWithFadeDuration");
+        }
+    });
+}
+
+static void applyTgkBacklight(float factor) {
+    ensureTgkBacklightFrameworks();
+    if (gTgkBrightnessClient && [gTgkBrightnessClient respondsToSelector:@selector(setProperty:forKey:)]) {
+        #pragma clang diagnostic push
+        #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+        [gTgkBrightnessClient performSelector:@selector(setProperty:forKey:) withObject:@(factor) withObject:@"DisplayBrightnessFactor"];
+        #pragma clang diagnostic pop
+    }
+    if (gTgkSetBacklightFn) {
+        gTgkSetBacklightFn(factor, factor < 0.5f ? 0.2f : 0.0f);
+    }
+}
+
+static void stopTgkBlackoutKeepaliveTimer(void) {
+    if (gTgkBlackoutKeepaliveTimer) {
+        dispatch_source_cancel(gTgkBlackoutKeepaliveTimer);
+        gTgkBlackoutKeepaliveTimer = nil;
+    }
+}
+
+static void restoreTgkBacklight(BOOL userInitiated) {
+    stopTgkBlackoutKeepaliveTimer();
+    if (userInitiated) {
+        gUserManuallyWokeForCurrentCall = YES;
+    }
+    if (gTgkBlackoutActive) {
+        gTgkBlackoutActive = NO;
+        tgkWriteState("com.tgkeepcam.sb.blackout_active", &gTokSbBlackoutActive, 0);
+        applyTgkBacklight(1.0f);
+        NSLog(@"[TGKeepCamTweak] Auto-blackout RESTORED (user=%d)", userInitiated ? 1 : 0);
+    }
+}
+
+static void startTgkBlackoutKeepaliveTimer(void) {
+    stopTgkBlackoutKeepaliveTimer();
+    gTgkBlackoutKeepaliveTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(
+        gTgkBlackoutKeepaliveTimer,
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)),
+        (uint64_t)(10 * NSEC_PER_SEC),
+        1 * NSEC_PER_SEC
+    );
+    dispatch_source_set_event_handler(gTgkBlackoutKeepaliveTimer, ^{
+        if (gTgkBlackoutActive && isTgKeepEnabled() && isAutoScreenOffEnabled() && isTgVideoActive() && !gUserManuallyWokeForCurrentCall) {
+            applyTgkBacklight(0.0f);
+        } else {
+            restoreTgkBacklight(NO);
+        }
+    });
+    dispatch_resume(gTgkBlackoutKeepaliveTimer);
+}
+
+static void scheduleAutoBlackoutForCall(void) {
+    gUserManuallyWokeForCurrentCall = NO;
+    gCallGen++;
+    uint64_t gen = gCallGen;
+    if (!isTgKeepEnabled() || !isAutoScreenOffEnabled()) {
+        return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (gen == gCallGen && isTgKeepEnabled() && isAutoScreenOffEnabled() && isTgVideoActive() && !gUserManuallyWokeForCurrentCall) {
+            gTgkBlackoutActive = YES;
+            tgkWriteState("com.tgkeepcam.sb.blackout_active", &gTokSbBlackoutActive, 1);
+            applyTgkBacklight(0.0f);
+            startTgkBlackoutKeepaliveTimer();
+            NSLog(@"[TGKeepCamTweak] Auto-blackout ENGAGED for Telegram video call");
+        }
+    });
 }
 
 static BOOL isRbsAssertionValid(id assertion) {
@@ -269,6 +414,7 @@ static void invalidateStandbyAssertion(void) {
         [gStandbyAssertion invalidate];
         gStandbyAssertion = nil;
     }
+    tgkWriteState("com.tgkeepcam.sb.assertion_active", &gTokSbAssertionActive, 0);
 }
 
 static void acquireBksFallbackStep(NSUInteger index) {
@@ -285,9 +431,11 @@ static void acquireBksFallbackStep(NSUInteger index) {
         name:@"TGKeepCamStandby"
         withHandler:^(BOOL acquired) {
             NSLog(@"[TGKeepCamTweak] Standby BKSProcessAssertion reason=%u acquired=%d", reason, acquired ? 1 : 0);
-            if (!acquired && (index + 1) < 2) {
+            if (acquired) {
+                tgkWriteState("com.tgkeepcam.sb.assertion_active", &gTokSbAssertionActive, 1);
+            } else if ((index + 1) < 2) {
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    if (isTgKeepEnabled() && isTgVideoActive()) {
+                    if (shouldHoldTelegramAssertion()) {
                         if (gStandbyAssertion) {
                             [gStandbyAssertion invalidate];
                             gStandbyAssertion = nil;
@@ -400,15 +548,104 @@ static BOOL tryAcquireRbsStandbyAssertion(pid_t pid) {
 static void ensureStandbyAssertion(void) {
     pid_t pid = readTelegramPidIfAlive();
     if (isRbsAssertionValid(gRbsAssertion) && (pid == 0 || gRbsTargetPid == pid)) {
+        tgkWriteState("com.tgkeepcam.sb.assertion_active", &gTokSbAssertionActive, 1);
         return;
     }
     if (!gRbsAssertion && gStandbyAssertion && [gStandbyAssertion valid] && (pid == 0 || gRbsTargetPid == pid)) {
+        tgkWriteState("com.tgkeepcam.sb.assertion_active", &gTokSbAssertionActive, 1);
         return;
     }
     invalidateStandbyAssertion();
-    if (!tryAcquireRbsStandbyAssertion(pid)) {
+    if (tryAcquireRbsStandbyAssertion(pid)) {
+        tgkWriteState("com.tgkeepcam.sb.assertion_active", &gTokSbAssertionActive, 1);
+    } else {
         gRbsTargetPid = pid;
         acquireBksFallbackStep(0);
+    }
+}
+
+static BOOL tryRbsLaunchTelegramBackground(void) {
+    dlopen("/System/Library/PrivateFrameworks/RunningBoardServices.framework/RunningBoardServices", RTLD_LAZY);
+    Class idCls = NSClassFromString(@"RBSProcessIdentity");
+    Class ctxCls = NSClassFromString(@"RBSLaunchContext");
+    Class reqCls = NSClassFromString(@"RBSLaunchRequest");
+    if (!idCls || !ctxCls || !reqCls) return NO;
+    @try {
+        if (![idCls respondsToSelector:@selector(identityForEmbeddedApplicationIdentifier:)]) return NO;
+        id identity = [idCls identityForEmbeddedApplicationIdentifier:kTelegramBundleID];
+        if (!identity || ![ctxCls respondsToSelector:@selector(contextWithIdentity:)]) return NO;
+        id ctx = [ctxCls contextWithIdentity:identity];
+        id req = [(RBSLaunchRequest *)[reqCls alloc] initWithContext:ctx];
+        if (req && [req respondsToSelector:@selector(execute:)]) {
+            NSError *err = nil;
+            BOOL ok = [(RBSLaunchRequest *)req execute:&err];
+            NSLog(@"[TGKeepCamTweak] RBSLaunchRequest fallback ok=%d err=%@", ok ? 1 : 0, err);
+            return ok;
+        }
+    } @catch (NSException *e) {
+        NSLog(@"[TGKeepCamTweak] RBSLaunchRequest exception: %@", e);
+    }
+    return NO;
+}
+
+static void wakeTelegramInBackgroundIfNeeded(BOOL force) {
+    if (!isTgKeepEnabled() || !isAutoWakeEnabled()) {
+        return;
+    }
+    pid_t pid = readTelegramPidIfAlive();
+    if (pid > 0) {
+        ensureStandbyAssertion();
+        return;
+    }
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    if (!force && (gWakeInFlight || (now - gLastWakeAttemptTime) < 45.0)) {
+        return;
+    }
+    gLastWakeAttemptTime = now;
+    gWakeInFlight = YES;
+
+    dlopen("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices", RTLD_LAZY);
+    Class svcCls = NSClassFromString(@"FBSOpenApplicationService");
+    Class optsCls = NSClassFromString(@"FBSOpenApplicationOptions");
+    if (svcCls && optsCls && [svcCls respondsToSelector:@selector(serviceWithDefaultShellEndpoint)] && [optsCls respondsToSelector:@selector(optionsWithDictionary:)]) {
+        id svc = [svcCls serviceWithDefaultShellEndpoint];
+        id opts = [optsCls optionsWithDictionary:@{ @"__ActivateSuspended": @YES }];
+        if (svc && [svc respondsToSelector:@selector(openApplication:withOptions:completion:)]) {
+            [(FBSOpenApplicationService *)svc openApplication:kTelegramBundleID withOptions:opts completion:^(id process, NSError *error) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    gWakeInFlight = NO;
+                    BOOL launched = (error == nil);
+                    if (!launched) {
+                        NSLog(@"[TGKeepCamTweak] FBSOpenApplicationService error=%@ -> trying RBSLaunchRequest", error);
+                        launched = tryRbsLaunchTelegramBackground();
+                    }
+                    if (launched) {
+                        gSbWakeCount++;
+                        tgkWriteState("com.tgkeepcam.sb.wake_count", &gTokSbWakeCount, gSbWakeCount);
+                        NSLog(@"[TGKeepCamTweak] Auto-wake launched %@ (count=%llu)", kTelegramBundleID, (unsigned long long)gSbWakeCount);
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                            if (shouldHoldTelegramAssertion()) {
+                                ensureStandbyAssertion();
+                            }
+                        });
+                    }
+                });
+            }];
+            return;
+        }
+    }
+
+    BOOL ok = tryRbsLaunchTelegramBackground();
+    gWakeInFlight = NO;
+    if (ok) {
+        gSbWakeCount++;
+        tgkWriteState("com.tgkeepcam.sb.wake_count", &gTokSbWakeCount, gSbWakeCount);
+        NSLog(@"[TGKeepCamTweak] Auto-wake launched %@ via RBS (count=%llu)", kTelegramBundleID, (unsigned long long)gSbWakeCount);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (shouldHoldTelegramAssertion()) {
+                ensureStandbyAssertion();
+            }
+        });
     }
 }
 
@@ -417,22 +654,46 @@ static void startSpringBoardWatchdog(void) {
     gSbWatchdogTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
     dispatch_source_set_timer(
         gSbWatchdogTimer,
-        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)),
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)),
         (uint64_t)(15 * NSEC_PER_SEC),
         2 * NSEC_PER_SEC
     );
     dispatch_source_set_event_handler(gSbWatchdogTimer, ^{
         tgkWriteState("com.tgkeepcam.tweak.sb", &gTokSbPid, (uint64_t)getpid());
-        if (isTgKeepEnabled() && isTgVideoActive()) {
+        if (isTgKeepEnabled() && isAutoWakeEnabled()) {
+            wakeTelegramInBackgroundIfNeeded(NO);
+            ensureStandbyAssertion();
+        } else if (isTgKeepEnabled() && isTgVideoActive()) {
             ensureStandbyAssertion();
         } else {
             invalidateStandbyAssertion();
+        }
+        if (gTgkBlackoutActive && (!isTgKeepEnabled() || !isAutoScreenOffEnabled() || !isTgVideoActive())) {
+            restoreTgkBacklight(NO);
         }
     });
     dispatch_resume(gSbWatchdogTimer);
 }
 
 %group SpringBoardHooks
+
+%hook SBLockHardwareButton
+- (void)buttonDown:(id)arg1 {
+    if (gTgkBlackoutActive) {
+        restoreTgkBacklight(YES);
+    }
+    %orig;
+}
+%end
+
+%hook SBHomeHardwareButton
+- (void)singlePressUp:(id)arg1 {
+    if (gTgkBlackoutActive) {
+        restoreTgkBacklight(YES);
+    }
+    %orig;
+}
+%end
 
 %hook FBScene
 - (void)updateSettings:(id)settings withTransitionContext:(id)context completion:(id)completion {
@@ -997,23 +1258,43 @@ static void handleDarwinNotification(
         if ([eventName isEqualToString:@"com.tgkeepcam.config.changed"]) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 BOOL enabled = isTgKeepEnabled();
-                savePersistedEnabledPref(enabled);
-                NSLog(@"[TGKeepCamTweak] Config synced in SpringBoard: enabled=%d", enabled ? 1 : 0);
-                if (enabled && isTgVideoActive()) {
+                BOOL autoWake = isAutoWakeEnabled();
+                BOOL autoScr = isAutoScreenOffEnabled();
+                savePersistedPrefs(enabled, autoWake, autoScr);
+                NSLog(@"[TGKeepCamTweak] Config synced in SpringBoard: enabled=%d autoWake=%d autoScreenOff=%d", enabled ? 1 : 0, autoWake ? 1 : 0, autoScr ? 1 : 0);
+                if (!enabled || !autoScr) {
+                    gCallGen++;
+                    restoreTgkBacklight(NO);
+                }
+                if (enabled && autoWake) {
+                    wakeTelegramInBackgroundIfNeeded(NO);
+                    ensureStandbyAssertion();
+                } else if (enabled && isTgVideoActive()) {
                     ensureStandbyAssertion();
                 } else {
                     invalidateStandbyAssertion();
                 }
             });
+        } else if ([eventName isEqualToString:@"com.tgkeepcam.wake_now"]) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                wakeTelegramInBackgroundIfNeeded(YES);
+            });
         } else if ([eventName isEqualToString:@"com.tgkeepcam.call.active"]) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (isTgKeepEnabled() && isTgVideoActive()) {
                     ensureStandbyAssertion();
+                    scheduleAutoBlackoutForCall();
                 }
             });
         } else if ([eventName isEqualToString:@"com.tgkeepcam.call.ended"]) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                invalidateStandbyAssertion();
+                gCallGen++;
+                restoreTgkBacklight(NO);
+                if (shouldHoldTelegramAssertion()) {
+                    ensureStandbyAssertion();
+                } else {
+                    invalidateStandbyAssertion();
+                }
             });
         }
     }
@@ -1029,13 +1310,22 @@ static void handleDarwinNotification(
 
     if ([procName isEqualToString:@"SpringBoard"] || [bundleID isEqualToString:@"com.apple.springboard"]) {
         gIsSpringBoard = YES;
-        BOOL persisted = loadPersistedEnabledPref();
-        tgkWriteState("com.tgkeepcam.enabled", &gTokEnabled, persisted ? 1ULL : 2ULL);
+        BOOL persistedEnabled = YES;
+        BOOL persistedWake = YES;
+        BOOL persistedScr = YES;
+        loadPersistedPrefs(&persistedEnabled, &persistedWake, &persistedScr);
+        tgkWriteState("com.tgkeepcam.enabled", &gTokEnabled, persistedEnabled ? 1ULL : 2ULL);
+        tgkWriteState("com.tgkeepcam.autowake", &gTokAutoWake, persistedWake ? 1ULL : 2ULL);
+        tgkWriteState("com.tgkeepcam.autoscreenoff", &gTokAutoScreenOff, persistedScr ? 1ULL : 2ULL);
+        tgkWriteState("com.tgkeepcam.sb.assertion_active", &gTokSbAssertionActive, 0);
+        tgkWriteState("com.tgkeepcam.sb.wake_count", &gTokSbWakeCount, 0);
+        tgkWriteState("com.tgkeepcam.sb.blackout_active", &gTokSbBlackoutActive, 0);
         tgkWriteState("com.tgkeepcam.tweak.sb", &gTokSbPid, (uint64_t)getpid());
         gSbPingCount = 1;
         tgkWriteState("com.tgkeepcam.sb.ping", &gTokSbPing, gSbPingCount);
 
         CFNotificationCenterAddObserver(center, NULL, handleDarwinNotification, CFSTR("com.tgkeepcam.config.changed"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+        CFNotificationCenterAddObserver(center, NULL, handleDarwinNotification, CFSTR("com.tgkeepcam.wake_now"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
         CFNotificationCenterAddObserver(center, NULL, handleDarwinNotification, CFSTR("com.tgkeepcam.call.active"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
         CFNotificationCenterAddObserver(center, NULL, handleDarwinNotification, CFSTR("com.tgkeepcam.call.ended"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
 

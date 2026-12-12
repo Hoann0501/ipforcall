@@ -8,6 +8,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
     ) -> Bool {
+        TweakBridge.shared.syncConfigToTweak()
         let win = UIWindow(frame: UIScreen.main.bounds)
         win.rootViewController = MainViewController()
         win.makeKeyAndVisible()
@@ -16,6 +17,6 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     }
 
     func applicationDidBecomeActive(_ application: UIApplication) {
-        TweakBridge.shared.syncEnabledStateToTweak()
+        TweakBridge.shared.syncConfigToTweak()
     }
 }
