@@ -157,6 +157,16 @@ typedef id (^TGKSceneTransitionBlock)(id);
 - (void)_simulateLockButtonPress;
 @end
 
+@interface SBLockHardwareButton : NSObject
+- (void)buttonDown:(id)arg1;
+- (void)singlePress:(id)arg1;
+- (void)singlePressUp:(id)arg1;
+@end
+
+@interface SBLockHardwareButtonActions : NSObject
+- (void)performSinglePressAction;
+@end
+
 static os_unfair_lock gNotifyLock = OS_UNFAIR_LOCK_INIT;
 static int gTokEnabled = NOTIFY_TOKEN_INVALID;
 static int gTokAutoWake = NOTIFY_TOKEN_INVALID;
@@ -201,6 +211,10 @@ static BOOL gUserManuallyWokeForCurrentCall = NO;
 static BOOL gNeedsBrightnessRestoreOnWake = NO;
 static BOOL gSimulatingPostCallLock = NO;
 static BOOL gSbVideoCallActive = NO;
+static BOOL gSbCallIncoming = NO;
+static NSTimeInterval gSbCallIncomingTime = 0;
+static BOOL gConsumedLockPressInCall = NO;
+static UIWindow *gTouchGuardWindow = nil;
 static uint64_t gCallGen = 0;
 static dispatch_source_t gTgkBlackoutKeepaliveTimer = nil;
 
@@ -429,7 +443,7 @@ static void ensureTgkBacklightFrameworks(void) {
     });
 }
 
-static void applyTgkBacklight(float factor) {
+static void applyTgkBacklightWithDuration(float factor, float duration) {
     ensureTgkBacklightFrameworks();
     if (gTgkBrightnessClient && [gTgkBrightnessClient respondsToSelector:@selector(setProperty:forKey:)]) {
         #pragma clang diagnostic push
@@ -438,8 +452,12 @@ static void applyTgkBacklight(float factor) {
         #pragma clang diagnostic pop
     }
     if (gTgkSetBacklightFn) {
-        gTgkSetBacklightFn(factor, factor < 0.5f ? 0.2f : 0.0f);
+        gTgkSetBacklightFn(factor, duration);
     }
+}
+
+static void applyTgkBacklight(float factor) {
+    applyTgkBacklightWithDuration(factor, factor < 0.5f ? 0.15f : 0.0f);
 }
 
 static void restoreCoreBrightnessOnly(void) {
@@ -452,6 +470,91 @@ static void restoreCoreBrightnessOnly(void) {
     }
 }
 
+static BOOL isAnyTgCallActiveInSpringBoard(void) {
+    if (gSbVideoCallActive || isTgVideoActive()) {
+        return YES;
+    }
+    if (gSbCallIncoming) {
+        NSTimeInterval elapsed = [[NSDate date] timeIntervalSince1970] - gSbCallIncomingTime;
+        if (elapsed >= 0 && elapsed < 35.0) {
+            return YES;
+        }
+        gSbCallIncoming = NO;
+    }
+    return NO;
+}
+
+static void showTgkTouchGuardWindow(void) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            showTgkTouchGuardWindow();
+        });
+        return;
+    }
+    if (!gTouchGuardWindow) {
+        UIWindow *win = nil;
+        if (@available(iOS 13.0, *)) {
+            for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+                if ([scene isKindOfClass:[UIWindowScene class]] &&
+                    (scene.activationState == UISceneActivationStateForegroundActive ||
+                     scene.activationState == UISceneActivationStateForegroundInactive)) {
+                    win = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
+                    break;
+                }
+            }
+            if (!win) {
+                for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+                    if ([scene isKindOfClass:[UIWindowScene class]]) {
+                        win = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
+                        break;
+                    }
+                }
+            }
+        }
+        if (!win) {
+            win = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+        }
+        win.windowLevel = UIWindowLevelAlert + 5000.0;
+        win.backgroundColor = [UIColor blackColor];
+        win.alpha = 1.0;
+        win.userInteractionEnabled = YES;
+        win.rootViewController = [[UIViewController alloc] init];
+        gTouchGuardWindow = win;
+    }
+    gTouchGuardWindow.frame = [UIScreen mainScreen].bounds;
+    gTouchGuardWindow.hidden = NO;
+}
+
+static void hideTgkTouchGuardWindow(void) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            hideTgkTouchGuardWindow();
+        });
+        return;
+    }
+    if (gTouchGuardWindow) {
+        gTouchGuardWindow.hidden = YES;
+    }
+}
+
+static void ensureScreenOnForManualWake(void) {
+    Class blCls = NSClassFromString(@"SBBacklightController");
+    id bl = nil;
+    if (blCls) {
+        if ([blCls respondsToSelector:@selector(sharedInstanceIfExists)]) {
+            bl = [(id)blCls sharedInstanceIfExists];
+        }
+        if (!bl && [blCls respondsToSelector:@selector(sharedInstance)]) {
+            bl = [(id)blCls sharedInstance];
+        }
+    }
+    if (bl && [bl respondsToSelector:@selector(screenIsOn)] && ![(SBBacklightController *)bl screenIsOn]) {
+        if ([bl respondsToSelector:@selector(turnOnScreenFullyWithBacklightSource:)]) {
+            [(SBBacklightController *)bl turnOnScreenFullyWithBacklightSource:1];
+        }
+    }
+}
+
 static void stopTgkBlackoutKeepaliveTimer(void) {
     if (gTgkBlackoutKeepaliveTimer) {
         dispatch_source_cancel(gTgkBlackoutKeepaliveTimer);
@@ -461,6 +564,7 @@ static void stopTgkBlackoutKeepaliveTimer(void) {
 
 static void restoreTgkBacklight(BOOL userInitiated) {
     stopTgkBlackoutKeepaliveTimer();
+    hideTgkTouchGuardWindow();
     if (userInitiated) {
         gUserManuallyWokeForCurrentCall = YES;
     }
@@ -468,13 +572,13 @@ static void restoreTgkBacklight(BOOL userInitiated) {
         gTgkBlackoutActive = NO;
         gNeedsBrightnessRestoreOnWake = NO;
         tgkWriteState("com.tgkeepcam.sb.blackout_active", &gTokSbBlackoutActive, 0);
-        applyTgkBacklight(1.0f);
+        applyTgkBacklightWithDuration(1.0f, 0.0f);
         NSLog(@"[TGKeepCamTweak] Auto-blackout RESTORED (user=%d)", userInitiated ? 1 : 0);
     }
 }
 
 static void lockDeviceAndKeepScreenOffAfterCall(uint64_t expectedGen) {
-    if (expectedGen != gCallGen || gSbVideoCallActive || isTgVideoActive() || gUserManuallyWokeForCurrentCall) {
+    if (expectedGen != gCallGen || isAnyTgCallActiveInSpringBoard() || gUserManuallyWokeForCurrentCall) {
         return;
     }
     Class blCls = NSClassFromString(@"SBBacklightController");
@@ -499,7 +603,7 @@ static void lockDeviceAndKeepScreenOffAfterCall(uint64_t expectedGen) {
         NSLog(@"[TGKeepCamTweak] Post-call lockUIFromSource invoked");
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (expectedGen != gCallGen || gSbVideoCallActive || isTgVideoActive() || gUserManuallyWokeForCurrentCall) {
+        if (expectedGen != gCallGen || isAnyTgCallActiveInSpringBoard() || gUserManuallyWokeForCurrentCall) {
             return;
         }
         BOOL stillOn = (bl && [bl respondsToSelector:@selector(screenIsOn)]) ? [(SBBacklightController *)bl screenIsOn] : YES;
@@ -518,6 +622,7 @@ static void lockDeviceAndKeepScreenOffAfterCall(uint64_t expectedGen) {
 }
 
 static void handlePostCallBlackoutCleanup(void) {
+    hideTgkTouchGuardWindow();
     if (gTgkBlackoutActive && isTgKeepEnabled() && isAutoScreenOffEnabled() && !gUserManuallyWokeForCurrentCall) {
         stopTgkBlackoutKeepaliveTimer();
         gTgkBlackoutActive = NO;
@@ -544,9 +649,11 @@ static void startTgkBlackoutKeepaliveTimer(void) {
         1 * NSEC_PER_SEC
     );
     dispatch_source_set_event_handler(gTgkBlackoutKeepaliveTimer, ^{
-        if (gTgkBlackoutActive && isTgKeepEnabled() && isAutoScreenOffEnabled() && (gSbVideoCallActive || isTgVideoActive()) && !gUserManuallyWokeForCurrentCall) {
-            applyTgkBacklight(0.0f);
-        } else if (!gSbVideoCallActive && !isTgVideoActive()) {
+        if (gTgkBlackoutActive && isTgKeepEnabled() && isAutoScreenOffEnabled() && isAnyTgCallActiveInSpringBoard() && !gUserManuallyWokeForCurrentCall) {
+            showTgkTouchGuardWindow();
+            applyTgkBacklightWithDuration(0.0f, 0.0f);
+        } else if (!isAnyTgCallActiveInSpringBoard()) {
+            gSbCallIncoming = NO;
             handlePostCallBlackoutCleanup();
         } else {
             restoreTgkBacklight(NO);
@@ -555,23 +662,18 @@ static void startTgkBlackoutKeepaliveTimer(void) {
     dispatch_resume(gTgkBlackoutKeepaliveTimer);
 }
 
-static void scheduleAutoBlackoutForCall(void) {
-    gUserManuallyWokeForCurrentCall = NO;
-    gNeedsBrightnessRestoreOnWake = NO;
-    gCallGen++;
-    uint64_t gen = gCallGen;
+static void engageTgkBlackoutNow(NSString *reason) {
     if (!isTgKeepEnabled() || !isAutoScreenOffEnabled()) {
         return;
     }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (gen == gCallGen && isTgKeepEnabled() && isAutoScreenOffEnabled() && (gSbVideoCallActive || isTgVideoActive()) && !gUserManuallyWokeForCurrentCall) {
-            gTgkBlackoutActive = YES;
-            tgkWriteState("com.tgkeepcam.sb.blackout_active", &gTokSbBlackoutActive, 1);
-            applyTgkBacklight(0.0f);
-            startTgkBlackoutKeepaliveTimer();
-            NSLog(@"[TGKeepCamTweak] Auto-blackout ENGAGED for Telegram video call");
-        }
-    });
+    gUserManuallyWokeForCurrentCall = NO;
+    gNeedsBrightnessRestoreOnWake = NO;
+    gTgkBlackoutActive = YES;
+    tgkWriteState("com.tgkeepcam.sb.blackout_active", &gTokSbBlackoutActive, 1);
+    showTgkTouchGuardWindow();
+    applyTgkBacklightWithDuration(0.0f, 0.0f);
+    startTgkBlackoutKeepaliveTimer();
+    NSLog(@"[TGKeepCamTweak] Auto-blackout ENGAGED immediately (%@)", reason ?: @"call");
 }
 
 static BOOL isRbsAssertionValid(id assertion) {
@@ -851,15 +953,19 @@ static void startSpringBoardWatchdog(void) {
         }
         if (gSbVideoCallActive && !isTgVideoActive()) {
             gSbVideoCallActive = NO;
+            gSbCallIncoming = NO;
             handlePostCallBlackoutCleanup();
         }
         if (gTgkBlackoutActive) {
-            if (!gSbVideoCallActive && !isTgVideoActive()) {
+            if (!isAnyTgCallActiveInSpringBoard()) {
+                gSbCallIncoming = NO;
                 handlePostCallBlackoutCleanup();
             } else if (!isTgKeepEnabled() || !isAutoScreenOffEnabled()) {
                 gNeedsBrightnessRestoreOnWake = NO;
                 restoreTgkBacklight(NO);
             }
+        } else if (!isAnyTgCallActiveInSpringBoard()) {
+            hideTgkTouchGuardWindow();
         }
     });
     dispatch_resume(gSbWatchdogTimer);
@@ -869,15 +975,55 @@ static void startSpringBoardWatchdog(void) {
 
 %hook SBLockHardwareButton
 - (void)buttonDown:(id)arg1 {
+    if (!gSimulatingPostCallLock && isTgKeepEnabled() && isAutoScreenOffEnabled() && isAnyTgCallActiveInSpringBoard()) {
+        gConsumedLockPressInCall = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            gConsumedLockPressInCall = NO;
+        });
+        if (gTgkBlackoutActive) {
+            restoreTgkBacklight(YES);
+            ensureScreenOnForManualWake();
+            NSLog(@"[TGKeepCamTweak] Power button woke screen during call (kept call alive)");
+        } else {
+            engageTgkBlackoutNow(@"user_lock_button");
+            NSLog(@"[TGKeepCamTweak] Power button blacked out screen during call (kept call alive)");
+        }
+        return;
+    }
+    gConsumedLockPressInCall = NO;
     if (!gSimulatingPostCallLock) {
         if (gTgkBlackoutActive) {
             gNeedsBrightnessRestoreOnWake = NO;
             restoreTgkBacklight(YES);
+            ensureScreenOnForManualWake();
         } else if (gNeedsBrightnessRestoreOnWake) {
             gNeedsBrightnessRestoreOnWake = NO;
             restoreCoreBrightnessOnly();
             NSLog(@"[TGKeepCamTweak] Brightness restored on hardware wake");
         }
+    }
+    %orig;
+}
+
+- (void)singlePress:(id)arg1 {
+    if (!gSimulatingPostCallLock && gConsumedLockPressInCall) {
+        return;
+    }
+    %orig;
+}
+
+- (void)singlePressUp:(id)arg1 {
+    if (!gSimulatingPostCallLock && gConsumedLockPressInCall) {
+        return;
+    }
+    %orig;
+}
+%end
+
+%hook SBLockHardwareButtonActions
+- (void)performSinglePressAction {
+    if (!gSimulatingPostCallLock && gConsumedLockPressInCall) {
+        return;
     }
     %orig;
 }
@@ -888,7 +1034,10 @@ static void startSpringBoardWatchdog(void) {
     if (gTgkBlackoutActive) {
         gNeedsBrightnessRestoreOnWake = NO;
         restoreTgkBacklight(YES);
-    } else if (gNeedsBrightnessRestoreOnWake) {
+        ensureScreenOnForManualWake();
+        return;
+    }
+    if (gNeedsBrightnessRestoreOnWake) {
         gNeedsBrightnessRestoreOnWake = NO;
         restoreCoreBrightnessOnly();
         NSLog(@"[TGKeepCamTweak] Brightness restored on hardware wake");
@@ -899,6 +1048,21 @@ static void startSpringBoardWatchdog(void) {
 
 %hook SBBacklightController
 - (void)turnOnScreenFullyWithBacklightSource:(long long)source {
+    if (gTgkBlackoutActive && isAnyTgCallActiveInSpringBoard() && !gUserManuallyWokeForCurrentCall) {
+        %orig;
+        applyTgkBacklightWithDuration(0.0f, 0.0f);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (gTgkBlackoutActive && isAnyTgCallActiveInSpringBoard() && !gUserManuallyWokeForCurrentCall) {
+                applyTgkBacklightWithDuration(0.0f, 0.0f);
+            }
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.30 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (gTgkBlackoutActive && isAnyTgCallActiveInSpringBoard() && !gUserManuallyWokeForCurrentCall) {
+                applyTgkBacklightWithDuration(0.0f, 0.0f);
+            }
+        });
+        return;
+    }
     if (gNeedsBrightnessRestoreOnWake && !gTgkBlackoutActive && !gSimulatingPostCallLock) {
         gNeedsBrightnessRestoreOnWake = NO;
         restoreCoreBrightnessOnly();
@@ -908,6 +1072,11 @@ static void startSpringBoardWatchdog(void) {
 }
 
 - (void)setBacklightFactor:(float)factor source:(long long)source {
+    if (factor > 0.05f && gTgkBlackoutActive && isAnyTgCallActiveInSpringBoard() && !gUserManuallyWokeForCurrentCall) {
+        %orig(0.0f, source);
+        applyTgkBacklightWithDuration(0.0f, 0.0f);
+        return;
+    }
     if (factor > 0.05f && gNeedsBrightnessRestoreOnWake && !gTgkBlackoutActive && !gSimulatingPostCallLock) {
         gNeedsBrightnessRestoreOnWake = NO;
         restoreCoreBrightnessOnly();
@@ -1585,10 +1754,14 @@ static BOOL shouldBlockNotificationName(NSString *name) {
 - (void)reportNewIncomingCallWithUUID:(NSUUID *)UUID update:(id)update completion:(void (^)(NSError *error))completion {
     markCallKitUUIDActive(UUID);
     stopTelegramSilentKeeper();
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), CFSTR("com.tgkeepcam.call.incoming"), NULL, NULL, true);
     NSLog(@"[TGKeepCamTweak] CXProvider reportNewIncomingCall uuid=%@", UUID.UUIDString ?: @"nil");
     void (^wrapped)(NSError *error) = ^(NSError *error) {
         if (error != nil) {
             markCallKitUUIDEnded(UUID);
+            if (!hasActiveCaptureSession() && !hasActiveCallKitCall()) {
+                updateTelegramVideoActiveState(NO);
+            }
             schedulePostCallRecoveryInTelegram(@"incoming_call_error");
         }
         if (completion) {
@@ -1880,19 +2053,44 @@ static void handleDarwinNotification(
             dispatch_async(dispatch_get_main_queue(), ^{
                 wakeTelegramInBackgroundIfNeeded(YES);
             });
+        } else if ([eventName isEqualToString:@"com.tgkeepcam.call.incoming"]) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                NSLog(@"[TGKeepCamTweak] SB recv call.incoming en=%d autoScr=%d", isTgKeepEnabled() ? 1 : 0, isAutoScreenOffEnabled() ? 1 : 0);
+                gSbCallIncoming = YES;
+                gSbCallIncomingTime = [[NSDate date] timeIntervalSince1970];
+                gCallGen++;
+                uint64_t expectedGen = gCallGen;
+                if (isTgKeepEnabled()) {
+                    ensureStandbyAssertion();
+                    if (isAutoScreenOffEnabled()) {
+                        engageTgkBlackoutNow(@"incoming_call");
+                    }
+                }
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    if (expectedGen == gCallGen && !gSbVideoCallActive && !isTgVideoActive()) {
+                        gSbCallIncoming = NO;
+                        handlePostCallBlackoutCleanup();
+                    }
+                });
+            });
         } else if ([eventName isEqualToString:@"com.tgkeepcam.call.active"]) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 NSLog(@"[TGKeepCamTweak] SB recv call.active en=%d autoScr=%d vid=%d", isTgKeepEnabled() ? 1 : 0, isAutoScreenOffEnabled() ? 1 : 0, isTgVideoActive() ? 1 : 0);
                 gSbVideoCallActive = YES;
+                gSbCallIncoming = NO;
+                gCallGen++;
                 if (isTgKeepEnabled()) {
                     ensureStandbyAssertion();
-                    scheduleAutoBlackoutForCall();
+                    if (isAutoScreenOffEnabled() && !gUserManuallyWokeForCurrentCall) {
+                        engageTgkBlackoutNow(@"call_active");
+                    }
                 }
             });
         } else if ([eventName isEqualToString:@"com.tgkeepcam.call.ended"]) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 NSLog(@"[TGKeepCamTweak] SB recv call.ended blackout=%d manualWake=%d", gTgkBlackoutActive ? 1 : 0, gUserManuallyWokeForCurrentCall ? 1 : 0);
                 gSbVideoCallActive = NO;
+                gSbCallIncoming = NO;
                 gCallGen++;
                 handlePostCallBlackoutCleanup();
                 if (shouldHoldTelegramAssertion()) {
@@ -1942,6 +2140,7 @@ static void handleDarwinNotification(
 
         CFNotificationCenterAddObserver(center, NULL, handleDarwinNotification, CFSTR("com.tgkeepcam.config.changed"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
         CFNotificationCenterAddObserver(center, NULL, handleDarwinNotification, CFSTR("com.tgkeepcam.wake_now"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+        CFNotificationCenterAddObserver(center, NULL, handleDarwinNotification, CFSTR("com.tgkeepcam.call.incoming"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
         CFNotificationCenterAddObserver(center, NULL, handleDarwinNotification, CFSTR("com.tgkeepcam.call.active"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
         CFNotificationCenterAddObserver(center, NULL, handleDarwinNotification, CFSTR("com.tgkeepcam.call.ended"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
 
