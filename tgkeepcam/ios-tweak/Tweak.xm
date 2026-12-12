@@ -456,10 +456,6 @@ static void applyTgkBacklightWithDuration(float factor, float duration) {
     }
 }
 
-static void applyTgkBacklight(float factor) {
-    applyTgkBacklightWithDuration(factor, factor < 0.5f ? 0.15f : 0.0f);
-}
-
 static void restoreCoreBrightnessOnly(void) {
     ensureTgkBacklightFrameworks();
     if (gTgkBrightnessClient && [gTgkBrightnessClient respondsToSelector:@selector(setProperty:forKey:)]) {
