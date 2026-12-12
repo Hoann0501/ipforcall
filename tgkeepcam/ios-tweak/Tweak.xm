@@ -164,7 +164,9 @@ typedef id (^TGKSceneTransitionBlock)(id);
 @end
 
 @interface SBLockHardwareButtonActions : NSObject
+- (void)performInitialButtonDownActions;
 - (void)performSinglePressAction;
+- (void)performFinalButtonUpActions;
 @end
 
 static os_unfair_lock gNotifyLock = OS_UNFAIR_LOCK_INIT;
@@ -214,6 +216,7 @@ static BOOL gSbVideoCallActive = NO;
 static BOOL gSbCallIncoming = NO;
 static NSTimeInterval gSbCallIncomingTime = 0;
 static BOOL gConsumedLockPressInCall = NO;
+static NSTimeInterval gLastPowerToggleTime = 0;
 static UIWindow *gTouchGuardWindow = nil;
 static uint64_t gCallGen = 0;
 static dispatch_source_t gTgkBlackoutKeepaliveTimer = nil;
@@ -972,17 +975,34 @@ static void startSpringBoardWatchdog(void) {
 %hook SBLockHardwareButton
 - (void)buttonDown:(id)arg1 {
     if (!gSimulatingPostCallLock && isTgKeepEnabled() && isAutoScreenOffEnabled() && isAnyTgCallActiveInSpringBoard()) {
+        BOOL isPressBegan = YES;
+        NSInteger gState = -1;
+        if ([arg1 isKindOfClass:[UIGestureRecognizer class]]) {
+            UIGestureRecognizerState st = [(UIGestureRecognizer *)arg1 state];
+            gState = (NSInteger)st;
+            isPressBegan = (st == UIGestureRecognizerStateBegan);
+        }
         gConsumedLockPressInCall = YES;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            gConsumedLockPressInCall = NO;
+            if (([[NSDate date] timeIntervalSince1970] - gLastPowerToggleTime) >= 0.75) {
+                gConsumedLockPressInCall = NO;
+            }
         });
+        if (!isPressBegan) {
+            return;
+        }
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        if ((now - gLastPowerToggleTime) < 0.45) {
+            return;
+        }
+        gLastPowerToggleTime = now;
         if (gTgkBlackoutActive) {
             restoreTgkBacklight(YES);
             ensureScreenOnForManualWake();
-            NSLog(@"[TGKeepCamTweak] Power button woke screen during call (kept call alive)");
+            NSLog(@"[TGKeepCamTweak] Power button woke screen during call (state=%ld)", (long)gState);
         } else {
             engageTgkBlackoutNow(@"user_lock_button");
-            NSLog(@"[TGKeepCamTweak] Power button blacked out screen during call (kept call alive)");
+            NSLog(@"[TGKeepCamTweak] Power button blacked out screen during call (state=%ld)", (long)gState);
         }
         return;
     }
@@ -1017,7 +1037,21 @@ static void startSpringBoardWatchdog(void) {
 %end
 
 %hook SBLockHardwareButtonActions
+- (void)performInitialButtonDownActions {
+    if (!gSimulatingPostCallLock && gConsumedLockPressInCall) {
+        return;
+    }
+    %orig;
+}
+
 - (void)performSinglePressAction {
+    if (!gSimulatingPostCallLock && gConsumedLockPressInCall) {
+        return;
+    }
+    %orig;
+}
+
+- (void)performFinalButtonUpActions {
     if (!gSimulatingPostCallLock && gConsumedLockPressInCall) {
         return;
     }
